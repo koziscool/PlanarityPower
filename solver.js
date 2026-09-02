@@ -965,6 +965,7 @@
         });
       }
     }
+    chargeClockWork(graph.links.length * (graph.links.length - 1) / 2);
 
     if (crossings.length > 250) {
       var coarseVertices = {};
@@ -1363,6 +1364,7 @@
     }
     profile.total = profile.protectedCrossings +
       profile.boundaryCrossings + profile.externalCrossings;
+    chargeClockWork(graph.links.length * (graph.links.length - 1) / 2);
     return profile;
   }
 
@@ -1515,6 +1517,7 @@
         });
       }
     }
+    chargeClockWork(graph.links.length * (graph.links.length - 1) / 2);
     return affected;
   }
 
@@ -1944,6 +1947,7 @@
       };
     }
 
+    chargeClockWork(graph.links.length * graph.links.length);
     var edgeCrossings = graph.links.map(function(link, index) {
       var count = 0;
       for (var other = 0; other < graph.links.length; other++) {
@@ -2106,6 +2110,7 @@
         });
       }
     }
+    chargeClockWork(graph.links.length * (graph.links.length - 1) / 2);
     return pairs;
   }
 
@@ -2358,21 +2363,40 @@
       if (index >= 0) protectedSet[index] = true;
     });
 
+    // Move one vertex and update the running crossing total incrementally.
+    //
+    // A single-vertex move can only change crossings on that vertex's own incident
+    // edges -- any crossing between two edges that both avoid it is untouched. So
+    // the delta is (crossings on those edges after) - (before), which is what
+    // countEdgeCrossings computes at O(degree * E) instead of O(E^2). At n=60 that
+    // is ~1,000 pair tests instead of ~14,000.
+    //
+    // This used to be a full intersections() sweep per transfer position and per
+    // repair step -- for a 10-vertex component with 6 repairs, ~18 sweeps per
+    // candidate. Under the work-charged clock that directly bought fewer candidates
+    // per search, so this is a solve-rate change, not only a speed one.
+    var current = peakCrossings;
+    function moveVertex(index, x, y) {
+      var node = simulation.nodes[index];
+      var edges = getNodeEdges(simulation, node);
+      var before = countEdgeCrossings(simulation, edges);
+      node[0] = x;
+      node[1] = y;
+      current += countEdgeCrossings(simulation, edges) - before;
+      if (current > peakCrossings) peakCrossings = current;
+    }
+
     transferPositions.forEach(function(position) {
-      simulation.nodes[position.index][0] = position.x;
-      simulation.nodes[position.index][1] = position.y;
-      peakCrossings = Math.max(peakCrossings, intersections(simulation.links));
+      moveVertex(position.index, position.x, position.y);
     });
-    var transferCrossings = intersections(simulation.links);
-    peakCrossings = Math.max(peakCrossings, transferCrossings);
+    var transferCrossings = current;
 
     var repairSteps = 0;
     while (repairSteps < cleanupLimit) {
       var repair = findAnchorBreakRepairMove(
         simulation, componentSet, protectedSet);
       if (!repair) break;
-      simulation.nodes[repair.index][0] = repair.x;
-      simulation.nodes[repair.index][1] = repair.y;
+      moveVertex(repair.index, repair.x, repair.y);
       repairPositions.push({
         index: repair.index,
         x: repair.x,
@@ -2380,14 +2404,13 @@
         mode: repair.mode,
         strategy: repair.strategy
       });
-      peakCrossings = Math.max(peakCrossings, intersections(simulation.links));
       repairSteps++;
     }
 
     return {
       positions: transferPositions.concat(repairPositions),
       transferCrossings: transferCrossings,
-      finalCrossings: intersections(simulation.links),
+      finalCrossings: current,
       repairSteps: repairSteps,
       peakCrossings: peakCrossings
     };
@@ -2536,6 +2559,7 @@
         if (intersect(link, other)) total++;
       }
     }
+    chargeClockWork(graph.links.length * graph.links.length);
     return total;
   }
 
@@ -3569,6 +3593,7 @@
               return pointInTriangle(graph.nodes[index], triPoints[0], triPoints[1], triPoints[2]);
             }).length;
             var componentBoundaryCrossings = 0;
+            chargeClockWork(graph.links.length * 3);
             graph.links.forEach(function(link) {
               var linkA = graph.nodes.indexOf(link[0]);
               var linkB = graph.nodes.indexOf(link[1]);
@@ -3683,6 +3708,7 @@
         if (intersect(link, triangleEdges[edgeIndex])) count++;
       }
     }
+    chargeClockWork(graph.links.length * 3);
     return count;
   }
 
@@ -4500,6 +4526,7 @@
     }
 
     var candidateSet = {};
+    chargeClockWork(graph.links.length * (graph.links.length - 1) / 2);
     for (var i = 0; i < graph.links.length; i++) {
       for (var j = i + 1; j < graph.links.length; j++) {
         if (!intersect(graph.links[i], graph.links[j])) continue;
@@ -5116,6 +5143,7 @@
 
     var conflicts = {};
     ranked.forEach(function(item) { conflicts[item.index] = []; });
+    chargeClockWork(graph.links.length * (graph.links.length - 1) / 2);
     for (var i = 0; i < graph.links.length; i++) {
       for (var j = i + 1; j < graph.links.length; j++) {
         if (!intersect(graph.links[i], graph.links[j])) continue;

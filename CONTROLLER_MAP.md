@@ -242,6 +242,121 @@ descent use failed.
 
 ---
 
+## Who actually does the work
+
+Strategy share of committed moves, 4 graphs each, fixed clock:
+
+| strategy family | 60v | 90v |
+|---|---|---|
+| barrier-edge (`stage2-anchor-break-barrier-transfer`) | **36.3%** | 7.5% |
+| adaptive descent (`adaptive-*`) | 43% | **64.5%** |
+| `anchored-centroid` | 13.2% | 20.8% |
+| region-compaction | 2.3% | **0%** (node gate 60) |
+| escape churn | 3.1% | 6.8% |
+
+**Two families are ~92% of all moves at both sizes.** Everything else is a rounding
+error by volume — which does not make it unimportant, see below.
+
+### The closers are <1% of moves and decide 43% of solves
+
+`suggestContainedTriangleSolve` and `suggestDominantBarrierTransfer` set
+`accepted: finalCrossings === 0`. They never commit on *improvement*, only on a
+projected **complete solve**. They are closers, not improvers.
+
+20 graphs per size:
+
+| | 60v | 90v |
+|---|---|---|
+| solved | 14/20 | 1/20 |
+| **solves finishing within 25 moves of a closer** | **6 of 14 (43%)** | 1 of 1 |
+| closer moves | 67 (~0.9% of all moves) | 12 |
+
+So the division of labour is: **barrier-edge and centroid get from ~3,000
+crossings to ~15; the closers convert ~15 to 0.**
+
+And that locates the 90v problem exactly. The closers are gated at `count <= 12-15`.
+At 90v the bulk phase stalls at 150-240 crossings, so **a qualifying state never
+arrives** — they are not failing, they are never asked. The 90v wall is entirely in
+the bulk phase, which is barrier-edge and centroid.
+
+---
+
+## The component BFS floods a whole side
+
+`sameSideSeedComponentsFromSeeds` has exactly two stopping conditions: the neighbour
+is on the wrong side of the barrier's infinite *line*, or `component.length > limit`.
+It never consults anchors. `cleanAnchorBreaksForBarrier` runs two lines earlier in
+the same pass and computes `oppositeSideNeighbours` per vertex — the BFS
+independently rediscovers those same edges and discards them.
+
+Measured, uncapped component sizes (top 6 barriers, both sides, near-endgame states):
+
+```
+n=60:  8, 23, 25, 28, 28, 33, 35, 36                    [cap is 40]
+n=90:  1, 1, 1, 5, 22, 31, 57, 66, 82, 83, 84, 87
+```
+
+A component of 35 in a 60-vertex graph is over half the graph; 87 of 90 is nearly
+all of it. The BFS is not finding a component, it is partitioning the graph by the
+barrier line and taking one side.
+
+**So `componentLimit: 40` is not an anchor detector. It is a threshold that happens
+to mean "one whole side of a 60-vertex graph."** Read correctly, barrier-edge is
+*"if this edge splits the graph and the smaller half fits under 40, move that
+half."* At 60v every half fits; at 90v none does. That is the whole size story.
+
+Consequence, measured: component-limit goes from 17% of rejections at 60v to **36%
+at 90v**, while acceptance falls 71% → 29% and candidates tested nearly halves —
+because these are rejected *before* simulation, burning barrier slots for nothing.
+
+### Two predicates were tested as cheap pre-filters. Both failed.
+
+Against 40 snapshots at 60v, cross-tabulated with what the simulation decided:
+
+| outcome | count | nucleusAnchored | tethered |
+|---|---|---|---|
+| ACCEPTED | 71 | 44% | 83% |
+| rejected: no-final-improvement | 336 | 62% | 90% |
+| rejected: component-limit | 66 | 92% | 82% |
+
+- **`tethered`** (a far-side neighbour whose edge reaches *around* the barrier
+  rather than crossing it) was **conceptually wrong**, not merely weak. Moving the
+  component *toward* a far-side neighbour shortens that edge — it is an attraction,
+  not an anchor. It fires on 83% of moves that work.
+- **`nucleusAnchored`** (the component contains a largest-clean-region vertex) has
+  real but blunt signal: 44% vs 62%. Gating on it rejects nearly half the good moves.
+
+Do not re-propose either as a uniform gate. The likely reason `nucleusAnchored` is
+blunt is that it is a *stage-specific* idea applied uniformly — see below.
+
+---
+
+## The regime metrics are computed every move and read by nothing
+
+`computeRegimeMetrics` is called only by `solver.html`, `interactive.html` (display)
+and `benchmark-stage2.js` (failure logging). **`solver.js` never calls it.**
+`nucleusFraction`, `crossingLoad`, `nucleusGrowth`, `boundaryConcentration` are all
+produced and consumed by nothing that decides anything — despite `METRICS.md` §5
+saying they exist "so the algo can read it next step."
+
+The unreachable `bad-nucleus` profile is the same intent a second time: a
+regime-dependent parameter set that a branch-ordering bug kept from ever firing.
+
+**This is probably where the next real gains are.** There is no universal right
+value for `componentLimit`, because what counts as a good moving component depends
+on lifecycle stage:
+
+- **bulk reduction** (high crossings, no nucleus) — nothing to protect, so moving a
+  whole side is fine and probably right. Large limit.
+- **nucleus building** — there is now structure worth not destroying; the component
+  must not swallow it.
+- **endgame** — local components only; a whole-side move wrecks a near-correct drawing.
+
+One constant cannot serve all three, which is why 40 looks arbitrary. It is a
+compromise across stages that also happens to encode a graph size.
+
+---
+
 ## Throttling: the time budgets do not bind headless
 
 Every structural search takes a `timeBudgetMs` (600 compaction, 250 anchor-break,

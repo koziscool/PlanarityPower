@@ -6832,6 +6832,39 @@
             node[1] + Math.sin(angle) * radius,
             prefix + 'local')) break;
       }
+
+      // Topological probes: aimed at the specific edges this vertex is currently
+      // crossing, rather than sampled blindly.
+      //
+      // The centroid, half-centroid and local-ring probes are all geometric --
+      // the ring in particular fires at a random angle shared across the whole
+      // pass, so it has no relationship to what is actually wrong. For the case
+      // wide Stage 1 exists to serve ("a move exists, greedy could not see it")
+      // the move is specific, and scattering is a poor way to find it.
+      //
+      // Reflecting the vertex across an edge it crosses states the complaint
+      // directly: this vertex is on the wrong side of that edge, put it on the
+      // other side. Same function suggestStage2Restart uses for restart-edge-jump.
+      if (spec.topological) {
+        var blockers = [];
+        for (var ei = 0; ei < edges.length && blockers.length < spec.topological; ei++) {
+          for (var li = 0; li < graph.links.length &&
+              blockers.length < spec.topological; li++) {
+            var other = graph.links[li];
+            if (other === edges[ei] || shareEndpoint(other, edges[ei])) continue;
+            if (!intersect(edges[ei], other)) continue;
+            if (blockers.indexOf(other) < 0) blockers.push(other);
+          }
+        }
+        chargeClockWork(edges.length * graph.links.length);
+        for (var bi2 = 0; bi2 < blockers.length; bi2++) {
+          var landing = reflectPointAcrossEdge(node, blockers[bi2], 0.04);
+          if (!landing) continue;
+          deterministicTested++;
+          if (testPosition(item, edges, crossingsBefore, landing[0], landing[1],
+              prefix + 'reflect')) break;
+        }
+      }
       if (bestImprovement >= strongImprovement) break;
     }
 
@@ -6941,6 +6974,9 @@
       localDirs: options.localDirs || 3,
       localRadii: options.localRadii || null,
       randomSamples: options.randomSamples === undefined ? 1 : options.randomSamples,
+      // Max reflect-across-a-crossing-edge probes per vertex. 0 = off (default),
+      // so the ordinary per-frame pass is unchanged.
+      topological: options.topological || 0,
       strategyPrefix: 'adaptive-'
     });
     var wideResult = null;
@@ -7039,6 +7075,111 @@
 
     if (result.move) result.move.search = attempt;
     return result.move;
+  }
+
+  // findDisplacedVertexMove: move the vertices that are furthest from where their
+  // own neighbours say they belong, when doing so is nearly free.
+  //
+  // Motivation. Watching a Tutte relaxation, the drawing separates and localizes
+  // very early -- dirty edges become shorter than clean ones within the first
+  // hundred moves. Our solver never does this at any stage: dirty edges sit at
+  // roughly 2x the median clean edge from start to finish. What you see instead
+  // are "sore thumb" vertices sitting far outside their own neighbourhood, which
+  // nothing ever pulls back, because Stage 1 ranks candidates purely by crossing
+  // involvement and takes whichever move descends fastest.
+  //
+  // Selector derived from a stuck 90v position (179 crossings, descent exhausted)
+  // where five vertices were picked out by eye as obviously wanting to move.
+  // Ranked by the escape function's sore-thumb score -- incident length x
+  // looseness -- they came 12th, 29th, 35th, 46th and 60th of 90. Ranked by plain
+  // DISPLACEMENT from the neighbour centroid they came 1st, 5th, 7th, 11th, 13th.
+  // So displacement is the signal; total incident length is not.
+  //
+  // But displacement alone is not enough: of the twelve most displaced vertices in
+  // that position, moving to centroid cost -3, +9, +74, +34, 0, +23, +1, +9, +3,
+  // +9, +1 and +13 crossings. The five picked by eye were exactly the ones costing
+  // <= +1; everything else cost +3 or worse. Hence the two-term rule.
+  //
+  // Note this is NOT the archived dirty-edge tie-break (see ALGO_ARCHIVE.md), which
+  // reordered moves that were already reducing crossings and failed. This adds a
+  // move that ordinary descent will not make at all.
+  function findDisplacedVertexMove(graph, options) {
+    options = options || {};
+    var count = intersections(graph.links);
+    if (count === 0) return null;
+    var minDisplacement = options.minDisplacement === undefined
+      ? 0.15 : options.minDisplacement;
+    var costLimit = options.costLimit === undefined ? 1 : options.costLimit;
+    var candidateLimit = options.candidateLimit || 8;
+
+    var ranked = [];
+    for (var i = 0; i < graph.nodes.length; i++) {
+      var node = graph.nodes[i];
+      var neighbors = getNeighbors(graph, node);
+      if (neighbors.length === 0) continue;
+      var cx = 0, cy = 0;
+      for (var k = 0; k < neighbors.length; k++) { cx += neighbors[k][0]; cy += neighbors[k][1]; }
+      cx /= neighbors.length; cy /= neighbors.length;
+      var displacement = Math.sqrt((cx - node[0]) * (cx - node[0]) +
+        (cy - node[1]) * (cy - node[1]));
+      if (displacement < minDisplacement) continue;
+      ranked.push({ index: i, node: node, cx: cx, cy: cy, displacement: displacement });
+    }
+    if (ranked.length === 0) return null;
+    ranked.sort(function(a, b) { return b.displacement - a.displacement; });
+    ranked = ranked.slice(0, candidateLimit);
+
+    // For each candidate take its largest step within the cost cap, and return up
+    // to `batch` of them ordered by how much displacement they close.
+    //
+    // Batching is not about amortising cost -- measured, this whole function is
+    // 0.69 ms/call against ordinary descent's 3.10, about 1% of solver time, so
+    // there is no expensive fixed overhead to spread. It is about the SHAPE of the
+    // intervention: a burst of several sore-thumb corrections in consecutive moves
+    // behaves differently from one every Nth move with descent rearranging things
+    // in between.
+    //
+    // Queued moves are computed against current positions, so by the time the
+    // later ones are played the graph has moved. The caller must re-check each
+    // one's cost before applying it; see the drain in SolverController.step.
+    var fractions = options.fractions || [1.0, 0.7, 0.4];
+    var batch = options.batch || 1;
+    var found = [];
+    for (var r = 0; r < ranked.length && found.length < batch; r++) {
+      var item = ranked[r];
+      var pick = null;
+      for (var f = 0; f < fractions.length; f++) {
+        var toX = item.node[0] + (item.cx - item.node[0]) * fractions[f];
+        var toY = item.node[1] + (item.cy - item.node[1]) * fractions[f];
+        toX = Math.max(0.02, Math.min(0.98, toX));
+        toY = Math.max(0.02, Math.min(0.98, toY));
+        if (isTooClose(graph, item.node, toX, toY)) continue;
+        var delta = evaluateMoveDelta(graph, item.node, toX, toY, count);
+        if (delta > costLimit) continue;
+        // fractions run largest first, so the first hit closes the most
+        pick = {
+          node: item.node, nodeIndex: item.index,
+          fromX: item.node[0], fromY: item.node[1],
+          toX: toX, toY: toY,
+          improvement: -delta,
+          delta: delta, closed: item.displacement * fractions[f],
+          strategy: 'displaced-centroid',
+          search: {
+            reason: 'pull v' + item.index + ' back toward its neighbour centroid',
+            displacement: item.displacement,
+            displacementClosed: item.displacement * fractions[f],
+            fraction: fractions[f],
+            crossingDelta: delta,
+            candidatesRanked: ranked.map(function(x) { return x.index; })
+          }
+        };
+        break;
+      }
+      if (pick) found.push(pick);
+    }
+    if (found.length === 0) return null;
+    found.sort(function(a, b) { return b.closed - a.closed || a.delta - b.delta; });
+    return options.batch ? found : found[0];
   }
 
   function externalAnchorCentroidForGroup(graph, group) {
@@ -7987,9 +8128,16 @@
     }
     state.wideStage1AttemptedAtBestCrossings = state.bestCrossingCount;
     var best = profileSection('stall-wide-stage1', function() {
+      // Probe mix. Previously 18 positions per vertex, of which 10 were uniform
+      // random -- over half the extra work was throwing darts. Half of those are
+      // now reflect-across-a-blocking-edge probes instead, keeping the per-vertex
+      // count the same so the work cost does not move. Set
+      // state.wideStage1Topological = 0 to restore the all-random mix for A/B.
       return findAdaptiveMinimizeMove(graph, state, {
         mainListLimit: 25,
-        randomSamples: 10,
+        randomSamples: state.wideStage1Topological === 0 ? 10 : 5,
+        topological: state.wideStage1Topological === undefined
+          ? 5 : state.wideStage1Topological,
         localDirs: 6,
         localRadii: [0.04, 0.08]
       });
@@ -8115,6 +8263,55 @@
           move: best,
           count: newCount
         };
+      }
+    }
+
+    // Interleaved with ordinary descent rather than placed after it. The
+    // opportunity is richest in the BULK phase, not the endgame -- measured at
+    // 60v, 91% of states above 150 crossings have a free move cutting a sore
+    // thumb's incident dirty length by >=15%, median 7 such moves available at
+    // once, median best cut 42%. A rung that only fires when descent is exhausted
+    // would almost never see that band. So it takes every Nth step instead.
+    //
+    // Off by default (interval 0). Set state.displacedInterval = N to fire on
+    // every Nth step; N large = occasional, N small = aggressive.
+    var displacedInterval = state.displacedInterval || 0;
+    if (displacedInterval > 0) {
+      var costLimit = state.displacedCostLimit === undefined
+        ? 1 : state.displacedCostLimit;
+
+      // Refill on the interval tick, but only when the previous burst is spent.
+      if ((!state.displacedQueue || state.displacedQueue.length === 0) &&
+          (state.totalMoves % displacedInterval) === 0) {
+        state.displacedQueue = profileSection('displaced-centroid', function() {
+          return findDisplacedVertexMove(graph, {
+            minDisplacement: state.displacedMinDisplacement,
+            costLimit: costLimit,
+            batch: state.displacedBatch || 8
+          });
+        }) || [];
+      }
+
+      // Drain one per step. The batch was priced against the positions at refill
+      // time and the graph has moved since, so re-check each move's cost before
+      // playing it and drop the ones that have gone stale.
+      while (state.displacedQueue && state.displacedQueue.length) {
+        var queued = state.displacedQueue.shift();
+        var node = graph.nodes[queued.nodeIndex];
+        if (!node) continue;
+        if (isTooClose(graph, node, queued.toX, queued.toY)) continue;
+        if (wouldOscillate(state, queued.nodeIndex, queued.toX, queued.toY)) continue;
+        var recheck = evaluateMoveDelta(graph, node, queued.toX, queued.toY, count);
+        if (recheck > costLimit) continue;
+        queued.node = node;
+        queued.fromX = node[0];
+        queued.fromY = node[1];
+        queued.improvement = -recheck;
+        queued.search.crossingDeltaAtPlay = recheck;
+        queued.search.queueRemaining = state.displacedQueue.length;
+        return this.applyMove(graph, state, count, queued, {
+          attachPlan: false
+        });
       }
     }
 
@@ -9316,6 +9513,7 @@
   exports.suggestStage1cResetPlan = suggestStage1cResetPlan;
   exports.suggestCascadeTriggerMove = suggestCascadeTriggerMove;
   exports.findAdaptiveMinimizeMove = findAdaptiveMinimizeMove;
+  exports.findDisplacedVertexMove = findDisplacedVertexMove;
   exports.createSolverController = createSolverController;
   exports.minimizeStep = minimizeStep;
   exports.solverStep = solverStep;

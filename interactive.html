@@ -180,6 +180,7 @@
       <label><input type="checkbox" id="show-numbers"> Show vertex #</label>
       <label><input type="checkbox" id="pause-on-escape" checked> Pause on escape</label>
       <label><input type="checkbox" id="deterministic-clock"> Deterministic solver clock</label>
+      <label title="Pull the most-displaced vertex back toward its neighbour centroid every Nth step, when it costs at most +1 crossing. 0 = off.">Displaced every: <input type="number" id="displaced-interval" value="20" min="0" max="50" style="width:45px"></label>
       <span id="status"></span>
     </div>
   </div>
@@ -537,6 +538,11 @@
         // Check if we should pause before escape moves
         var pauseOnEscape = document.getElementById('pause-on-escape').checked;
         puzzle.solverState.pauseBeforeEscape = pauseOnEscape;
+        // Read live so the interval can be changed mid-run.
+        var displacedInput = document.getElementById('displaced-interval');
+        puzzle.solverState.displacedInterval =
+          displacedInput ? (Number(displacedInput.value) || 0) : 0;
+        puzzle.solverState.displacedBatch = 8;
         result = solverStepCore(graph, puzzle.solverState);
       }
       
@@ -1491,7 +1497,7 @@
       var progressMetrics = computeProgressMetrics(puzzle.graph, analysis);
       puzzle.progressMetrics = progressMetrics;
       refreshStoryMetrics(puzzle);
-      updateBetaMetrics(analysis, progressMetrics, puzzle.storyMetrics, puzzle.regimeMetrics);
+      updateBetaMetrics(analysis, progressMetrics, puzzle.storyMetrics, puzzle.regimeMetrics, puzzle.graph);
 
       document.getElementById('diagnosis').innerHTML =
         '<div>Crossings: ' + analysis.crossings + '</div>' +
@@ -1520,9 +1526,34 @@
       return analysis;
     }
 
-    function updateBetaMetrics(analysis, progress, story, regime) {
+    function updateBetaMetrics(analysis, progress, story, regime, graph) {
       var box = document.getElementById('beta-metrics');
       if (!box || !analysis || !analysis.edgeLengthByDegree) return;
+
+      // Localization readout. This is the quantity where our solver differs most
+      // from a Tutte relaxation: Tutte drives dirty edges BELOW clean length
+      // (medDirty/medClean about 1.4 -> 0.6, maxDirty/maxClean 1.7 -> 0.08) within
+      // its first hundred moves, while ours sits near 2x from start to finish.
+      // Lower is more localized. Valid right after intersections(), which
+      // analyzeGraphState has just run.
+      var dirtyBlock = '';
+      if (graph && Solver.dirtyEdgeStats) {
+        var de = Solver.dirtyEdgeStats(graph);
+        dirtyBlock =
+          '<div class=\"metrics-title\" style=\"margin-top:8px;\">Localization</div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">Dirty edges</span>' +
+            '<span class=\"metric-value\">' + de.dirtyCount + ' / ' +
+            (de.dirtyCount + de.cleanCount) + '</span></div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">med dirty / med clean</span>' +
+            '<span class=\"metric-value\">' + de.medianDirtyRatio.toFixed(2) +
+            'x</span></div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">max dirty / med clean</span>' +
+            '<span class=\"metric-value\">' + de.maxDirtyRatio.toFixed(2) +
+            'x</span></div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">longest dirty edge</span>' +
+            '<span class=\"metric-value\">e' + de.worstDirtyEdgeIndex +
+            '</span></div>';
+      }
       var edgeLength = analysis.edgeLengthByDegree;
       var buckets = edgeLength.buckets.map(function(bucket) {
         return '<div class="metric-bucket">d' + bucket.bucket +
@@ -1625,6 +1656,7 @@
           '<span class="metric-value">' +
           edgeLength.vertexAverageIncidentLogLength.toFixed(2) +
           '</span></div>' +
+        dirtyBlock +
         progressBlock +
         storyBlock +
         regimeBlock +

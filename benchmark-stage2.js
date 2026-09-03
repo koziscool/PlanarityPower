@@ -192,6 +192,24 @@ function runPuzzle(index, sourceGraph, maxMoves) {
   if (process.env.ENABLE_WIDE_STAGE1 === '1') {
     state.enableWideStage1 = true;
   }
+  // Wide Stage 1 probe mix: how many reflect-across-a-blocking-edge probes per
+  // vertex replace uniform random ones. 0 restores the original all-random mix.
+  if (process.env.WIDE_TOPOLOGICAL !== undefined) {
+    state.wideStage1Topological = Number(process.env.WIDE_TOPOLOGICAL);
+  }
+  // Displaced-vertex rung: fire on every Nth step. 0 (default) = off.
+  if (process.env.DISPLACED_INTERVAL) {
+    state.displacedInterval = Number(process.env.DISPLACED_INTERVAL);
+  }
+  if (process.env.DISPLACED_MIN) {
+    state.displacedMinDisplacement = Number(process.env.DISPLACED_MIN);
+  }
+  if (process.env.DISPLACED_COST !== undefined) {
+    state.displacedCostLimit = Number(process.env.DISPLACED_COST);
+  }
+  if (process.env.DISPLACED_BATCH) {
+    state.displacedBatch = Number(process.env.DISPLACED_BATCH);
+  }
   if (process.env.ANCHORED_SHAKEUP_MIN) {
     state.anchoredShakeupMinNodes = Number(process.env.ANCHORED_SHAKEUP_MIN);
   }

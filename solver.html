@@ -114,6 +114,7 @@
     <label>Speed: <input type="range" id="speed" min="1" max="100" value="70" style="width:100px"></label>
     <label><input type="checkbox" id="auto-add" checked> Auto-add replacements</label>
     <label><input type="checkbox" id="deterministic-clock"> Deterministic solver clock</label>
+    <label title="Pull the most-displaced vertices back toward their neighbour centroids: a burst of up to 8, every Nth step, each costing at most +1 crossing. 0 = off.">Displaced every: <input type="number" id="displaced-interval" value="20" min="0" max="50" style="width:45px"></label>
     <button id="start-btn">Start</button>
     <button id="add-btn">+6 More</button>
     <button id="reset-btn">Clear All</button>
@@ -438,6 +439,13 @@
       
       // Use shared solver step from solver.js
       puzzle.solverState = puzzle.solverState || {};
+      // Read live so the interval can be changed mid-run. Note this defaults ON
+      // here and in interactive.html, but stays OFF headless -- benchmark-stage2
+      // needs DISPLACED_INTERVAL=20 DISPLACED_BATCH=8 to match what the UIs show.
+      var displacedInput = document.getElementById('displaced-interval');
+      puzzle.solverState.displacedInterval =
+        displacedInput ? (Number(displacedInput.value) || 0) : 0;
+      puzzle.solverState.displacedBatch = 8;
       var result = solverStepCore(graph, puzzle.solverState);
       
       if (result.done) {

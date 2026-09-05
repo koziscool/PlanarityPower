@@ -7288,6 +7288,146 @@
   // what any correct drawing needs. So this is a measured floor, not a threshold.
   var TARGET_ANISOTROPY = 0.325;
 
+  // suggestRepulsionBubble: inflate a region until its vertices have room.
+  //
+  // A pressure wave, not a search. Seeded at a point -- by default the centroid of
+  // the crossing-involved vertices, since that is where room is actually needed --
+  // it pushes everything nearby radially outward, then keeps pushing whoever gets
+  // shoved into until the displaced vertices find space.
+  //
+  // The inflation amount is DERIVED, not chosen. If the bubble holds k vertices
+  // inside radius R, and the drawing as a whole carries D vertices per unit area,
+  // then the radius those k vertices are "entitled" to is sqrt(k / (pi*D)). Expand
+  // to that. A region at the graph's average density does not move at all; a
+  // region packed three times tighter than average expands until it isn't.
+  //
+  // Radial ordering is preserved (the map is monotone in r about the seed), so the
+  // inflation itself is well behaved; what it can break is edges leaving the
+  // bubble, which is what the relaxation afterwards is for.
+  function suggestRepulsionBubble(graph, options) {
+    options = options || {};
+    var baseCrossings = intersections(graph.links);
+    if (baseCrossings === 0) return null;
+    var maxPasses = options.maxPasses || 6;
+    var cleanupSteps = options.cleanupSteps || 40;
+    var n = graph.nodes.length;
+
+    // --- seed: where are the crossings? ---
+    var seed = options.seedPoint;
+    var dirty = [];
+    for (var i = 0; i < n; i++) if (graph.nodes[i].intersection) dirty.push(i);
+    if (!seed) {
+      if (dirty.length === 0) return null;
+      var sx = 0, sy = 0;
+      for (var d = 0; d < dirty.length; d++) {
+        sx += graph.nodes[dirty[d]][0]; sy += graph.nodes[dirty[d]][1];
+      }
+      seed = [sx / dirty.length, sy / dirty.length];
+    }
+
+    // --- radius: enclose the crossing-involved vertices ---
+    var R = options.radius;
+    if (!R) {
+      R = 0;
+      for (var d2 = 0; d2 < dirty.length; d2++) {
+        var ddx = graph.nodes[dirty[d2]][0] - seed[0];
+        var ddy = graph.nodes[dirty[d2]][1] - seed[1];
+        R = Math.max(R, Math.sqrt(ddx * ddx + ddy * ddy));
+      }
+      R = Math.max(R, 3 * MIN_NODE_DIST);
+    }
+
+    // --- global density, from the drawing's own bounding box ---
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (var b = 0; b < n; b++) {
+      minX = Math.min(minX, graph.nodes[b][0]); maxX = Math.max(maxX, graph.nodes[b][0]);
+      minY = Math.min(minY, graph.nodes[b][1]); maxY = Math.max(maxY, graph.nodes[b][1]);
+    }
+    var area = Math.max(1e-6, (maxX - minX) * (maxY - minY));
+    var density = n / area;
+
+    var inside = [], radii = [];
+    for (var v = 0; v < n; v++) {
+      var vx = graph.nodes[v][0] - seed[0], vy = graph.nodes[v][1] - seed[1];
+      var r = Math.sqrt(vx * vx + vy * vy);
+      if (r <= R) { inside.push(v); radii.push(r); }
+    }
+    if (inside.length < 3) return null;
+
+    var entitled = Math.sqrt(inside.length / (Math.PI * density));
+    if (entitled <= R * 1.02) return null;      // already at or above average density
+    var inflate = entitled / R;
+
+    var sim = cloneGraph(graph);
+    var schedule = [];
+    function place(index, x, y) {
+      x = Math.max(0.02, Math.min(0.98, x));
+      y = Math.max(0.02, Math.min(0.98, y));
+      sim.nodes[index][0] = x; sim.nodes[index][1] = y;
+      schedule.push({ index: index, x: x, y: y, mode: 'bubble' });
+    }
+
+    // --- pass 1: inflate ---
+    for (var q = 0; q < inside.length; q++) {
+      var vi = inside[q], rr = radii[q];
+      if (rr < 1e-9) continue;                   // vertex at the seed stays put
+      var scale = 1 + (inflate - 1) * (1 - rr / R);   // full push at the centre, none at the rim
+      var ux = (graph.nodes[vi][0] - seed[0]) / rr;
+      var uy = (graph.nodes[vi][1] - seed[1]) / rr;
+      place(vi, seed[0] + ux * rr * scale, seed[1] + uy * rr * scale);
+    }
+
+    // --- further passes: whoever got crowded gets pushed on ---
+    var target = options.targetSpacing || (2 * MIN_NODE_DIST);
+    for (var pass = 1; pass < maxPasses; pass++) {
+      var moved = 0;
+      for (var a = 0; a < n; a++) {
+        var nearest = Infinity, nx = 0, ny = 0;
+        for (var c = 0; c < n; c++) {
+          if (c === a) continue;
+          var cdx = sim.nodes[a][0] - sim.nodes[c][0];
+          var cdy = sim.nodes[a][1] - sim.nodes[c][1];
+          var cd = Math.sqrt(cdx * cdx + cdy * cdy);
+          if (cd < nearest) { nearest = cd; nx = cdx; ny = cdy; }
+        }
+        if (nearest >= target || nearest < 1e-9) continue;
+        // push directly away from whoever is crowding it, just far enough
+        var push = (target - nearest);
+        place(a, sim.nodes[a][0] + nx / nearest * push,
+                 sim.nodes[a][1] + ny / nearest * push);
+        moved++;
+      }
+      if (moved === 0) break;
+    }
+    if (schedule.length === 0) return null;
+
+    var peak = intersections(sim.links);
+    var rollout = stage1Rollout(sim, cleanupSteps);
+
+    // collapse repeated moves of the same vertex to its final position
+    var finalPos = {};
+    for (var sIdx = 0; sIdx < schedule.length; sIdx++) finalPos[schedule[sIdx].index] = schedule[sIdx];
+    var positions = Object.keys(finalPos).map(function(k) { return finalPos[k]; });
+
+    return {
+      strategy: 'repulsion-bubble',
+      positions: positions,
+      component: positions.map(function(p) { return p.index; }),
+      seed: seed,
+      radius: R,
+      entitledRadius: entitled,
+      inflate: inflate,
+      insideCount: inside.length,
+      baseCrossings: baseCrossings,
+      peakCrossings: peak,
+      finalCrossings: rollout.finalCrossings,
+      anisotropyBefore: medianLocalAnisotropy(graph),
+      anisotropyAfter: medianLocalAnisotropy(sim),
+      reason: 'inflate ' + inside.length + ' vertices around the crossing centroid ' +
+        'from r=' + R.toFixed(3) + ' to r=' + entitled.toFixed(3)
+    };
+  }
+
   function suggestDilationCascade(graph, options) {
     options = options || {};
     var baseCrossings = intersections(graph.links);
@@ -9985,6 +10125,7 @@
   exports.findAdaptiveMinimizeMove = findAdaptiveMinimizeMove;
   exports.findDisplacedVertexMove = findDisplacedVertexMove;
   exports.suggestDilationCascade = suggestDilationCascade;
+  exports.suggestRepulsionBubble = suggestRepulsionBubble;
   exports.medianLocalAnisotropy = medianLocalAnisotropy;
   exports.createSolverController = createSolverController;
   exports.minimizeStep = minimizeStep;

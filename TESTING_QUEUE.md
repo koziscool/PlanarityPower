@@ -110,11 +110,41 @@ consumes the budget the working strategies need. This is the partial-metering le
 again: an unproductive strategy does not merely fail to help, it crowds out. Any
 interval tuning must watch what it displaces, not just its own solve count.
 
-## Open — not yet measured
+### Composition is not additive — the central result
 
-- **Dilation + shakeup together.** Running at time of writing; the three single
-  strategies are +6, +9, +6 over baseline and the two measured pairs compose, so the
-  question is whether all three do.
+Every strategy here is positive alone. They do not combine that way.
+
+| 90v, six seeds | solved | per seed |
+|---|---|---|
+| baseline | 13/120 | `[0 2 0 3 5 3]` |
+| dilation `iv=20` | 19/120 | `[2 4 0 5 3 5]` |
+| displaced `iv=3 b=1` | 19/120 | — |
+| shakeup | 22/120 | `[5 3 2 4 3 5]` |
+| **shakeup + displaced** | **32/120** | `[7 6 5 9 2 3]` |
+| **dilation + shakeup** | **13/120** | `[2 2 2 2 3 2]` |
+
+Shakeup + displaced composes: +9 and +6 separately, +19 together. Dilation + shakeup
+**destroys both**, landing exactly on baseline.
+
+**The per-seed spread is the tell.** `[2 2 2 2 3 2]` is nearly flat, where every other
+arm ranges from 0 to 9. That is not bad luck across graphs — it is every graph
+reaching the same mediocre place, which is what budget starvation looks like. Neither
+strategy gets enough metered work to finish what it starts.
+
+The distinguishing property is cost, not compatibility. Dilation is expensive (4,696
+cascade moves per 20 puzzles) and shakeup is expensive; the displaced rung is cheap.
+Two expensive strategies cannot share one budget.
+
+**Consequences for anything built next:**
+
+1. **Measure every pair, never assume additivity.** Single-strategy deltas do not
+   predict combined ones, in either direction.
+2. **Report what a strategy displaces.** `iv=5` dilation drove barrier transfers from
+   352 to 0; dilation+shakeup flattened the seed spread. Both are visible in the
+   strategy counters and invisible in the solve count alone.
+3. **A flat per-seed spread means starvation, not noise.** Check it before tuning.
+
+## Open — not yet measured
 - **Cascade accept criterion.** It judges with `stage1Rollout`, which is descent-only
   and blind to the enabling effect it exists to produce. Should roll out with the full
   ladder. This is the most likely reason it declines good opportunities — including

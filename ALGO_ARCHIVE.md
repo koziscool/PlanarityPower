@@ -836,3 +836,153 @@ solver policy.
 
 *Last updated: June 2026*
 *To restore a removed strategy, retrieve it from Git history and benchmark it before reconnecting it.*
+
+---
+
+# Session 2026-09-01 → 09-04: displacement, dilation, repulsion
+
+## 0. The deterministic clock was broken — read this before trusting older numbers
+
+`timeBudgetMs` is not wall-clock time; it is a **metered work counter**
+(`deterministicClock`, `solver.js:22-75`), charged in units of crossing pair-tests
+via `chargeClockWork(pairTests)`.
+
+Before this session only *some* work was charged. Two searches were consuming ~89%
+of runtime while charging nothing, so they ran to completion regardless of budget
+and crowded out everything downstream. `chargeClockWork` calls were added to 14
+functions.
+
+Two consequences that must not be re-derived optimistically:
+
+1. **Any benchmark number from before this fix is not comparable to one after it.**
+2. **Partial metering is worse than none** — measured 65.0% vs 72.5% at 60v.
+   Unmetered work crowds out metered work, so a half-finished metering pass is a
+   regression, not a step toward one.
+
+**Budget calibration.** The browser (`solver.html`) wall-clock budget corresponds to
+roughly `workPerMs 60000`. The headless default of 150000 is about 2.5× more
+generous. Strategies can therefore rank differently in the two — the displaced rung
+below is worth +10 points at 60000 and 0 at 150000. **Measure at the budget you
+care about.**
+
+## 1. Baselines (six seeds, `--deterministic-clock`, `workPerMs 150000`)
+
+| size | solved |
+|---|---|
+| 60v | 72.5% |
+| 90v | 10.8% (13/120) |
+
+The 60v figure supersedes the ~50% quoted in older docs, which predates the clock
+fix.
+
+## 2. Displaced-vertex rung — WORKS, committed (`090a5fb`)
+
+`findDisplacedVertexMove` (`solver.js:~7106`). Ranks vertices by distance from their
+neighbour centroid, takes the top 8, and for each tries the largest step in
+`[1.0, 0.7, 0.4]` toward that centroid whose crossing delta is within `costLimit`
+(1). Minimum displacement 0.15.
+
+These are the "sore thumb" vertices — far from their neighbours, not anchored by
+anything, and the ordinary descent never picks them up because pulling them in does
+not immediately reduce crossings.
+
+| arm | 90v solved |
+|---|---|
+| off | 13/120 |
+| interval 3, batch 1 | **19/120** |
+| interval 15, batch 8 | 8/60 (three-seed) |
+
+Drip beats burst. At 60v, burst costs −11% moves per solve; at 90v it gives nothing.
+
+**Why it is a filter, not a weighted sum.** The failed dirty-edge tie-break
+(section 3) was a composite score with an exchange rate between two quantities.
+This rule has no exchange rate: rank by one quantity, veto by another. That
+distinction is the transferable lesson of the session.
+
+## 3. Dirty-edge steering — DOES NOT WORK
+
+`ctx.dirtySteering` in `runDescentPass`: among crossing-reducing positions, prefer
+the one that most shortens dirty edges. Implemented, measured, off by default.
+
+No improvement at any slack setting. The metric (`dirtyEdgeStats`, `solver.js:~3216`)
+is retained and is real — it separates solved from failed runs — but it does not
+work as a tie-break inside descent.
+
+## 4. `spec.topological` / wide Stage 1 — measured harmful
+
+Reflect-across-blocking-edge probes (`reflectPointAcrossEdge`), wired only into wide
+Stage 1. Wide Stage 1 is off, and turning it on measures **worse**. Left in place
+but not enabled.
+
+## 5. Dilation cascade — partial
+
+`suggestDilationCascade` (`solver.js:7431`). Core neighbourhood bows perpendicular to
+its collapse axis and stretches along it; concentric rings then push radially
+outward with per-ring decay, terminating when displaced vertices find room.
+
+Two errors worth not repeating:
+
+- **Amplitude scaled to edge length was ~8× too large.** `1.6 × medianEdge` = 0.07
+  against a median *spacing* of 0.009 took 6 crossings to a peak of 300. Scale to
+  spacing, not edge length.
+- **Clamping amplitude by locally-available space produced nothing at all.** In a
+  jammed graph the nearest non-group vertex is about one median spacing away, so
+  "available" ≈ 0 in exactly the situation the cascade exists to fix. Availability
+  belongs in the *ring termination test*, not the amplitude.
+
+Known-wrong, not yet fixed: the accept test rolls out with `stage1Rollout`
+(descent only), which is blind to the enabling effect — it rejected a cascade on
+graph 18 that the **full ladder then solved** (87 crossings → solved in 55 moves).
+Any accept test for a perturbation strategy has to use the ladder that will
+actually run afterwards.
+
+## 6. Repulsion bubble — new, `suggestRepulsionBubble` (`solver.js:7307`)
+
+Seeded at a point (default: the centroid of the crossing-involved vertices), pushes
+everything within radius R radially outward, then keeps pushing whoever gets crowded
+until they find room.
+
+**The inflation amount is derived, not tuned.** If the bubble holds k vertices inside
+radius R and the drawing carries D vertices per unit area, the radius those k are
+entitled to is `sqrt(k / (πD))`. Expand to that. A region at average density does
+not move at all; one packed three times tighter expands until it isn't.
+
+### Not evaluated — and the two test positions cannot evaluate it
+
+**Read this before using `~/Downloads/solver-graph-{18,30}-replay.json` as test cases.**
+
+Single runs on those two positions say nothing. Over 25 RNG seeds each, from the
+*untouched* position:
+
+| | plain | `enableAnchoredShakeup` |
+|---|---|---|
+| graph 18 | 14/25 | 11/25 |
+| graph 30 | 10/25 | 22/25 |
+
+Neither position is a deterministic failure. Graph 18 solves itself on 56% of
+seeds. So "apply intervention X, position solves" is a coin flip reported as a
+result, and every single-run comparison built on these two graphs — including the
+dilation cascade's apparent success on graph 18 — measured seed luck.
+
+### Two harness bugs behind that, both previously documented and both repeated
+
+1. **`setDeterministicClock(true)` omitted.** Without it the ladder gets wall-clock
+   budgets, which on a fast machine are far more generous than the metered ones.
+   Under the unmetered harness a repulsion bubble solved graph 30 on 28/32 seed-and-
+   radius combinations — and so did *random jitter of matched magnitude*, on 31/32.
+   Both arms were inflated to the ceiling, which is precisely why they looked equal.
+2. **`Math.random` not re-seeded.** `benchmark-stage2.js:521` sets
+   `Math.random = seededRandom(seed ^ 0x9e3779b9)`. Without it the solver's random
+   probes vary run to run, so two runs of the same code on the same graph disagree.
+
+`scratchpad/harness.js` does both and is the thing to copy. **The standing rule in
+METRICS.md — validate a trace harness against a known benchmark seed before reading
+science off it — was written after this same failure and did not prevent it. Treat
+a harness that has not reproduced a benchmark number as producing no evidence.**
+
+### What a valid test of the bubble needs
+
+Not these two graphs. A perturbation strategy has to be measured the way the
+displaced rung was: wired to a controller rung, run over the full six-seed
+benchmark, against the arm with it off. Anything else cannot separate the strategy
+from the RNG.

@@ -279,3 +279,27 @@ scaling along the minor axis moves each point by `projection × (factor−1)`, a
 projections are ~0 by definition of collapsed. Measured: at ratio 0.037 a factor of
 3 moved points 0.0066 — less than `MIN_NODE_DIST`. Any dilation that is to work
 must be **non-affine**.
+
+---
+
+## Harness validation — this failed twice, read before writing a new one
+
+A trace harness that does not reproduce a known benchmark number is producing no
+evidence. Two omissions, each of which silently changed the answer:
+
+1. **`solver.setDeterministicClock(true)`.** Without it the controller's search
+   budgets are real wall-clock milliseconds, which on a fast machine are far more
+   generous than the metered ones. Everything solves, arms become indistinguishable,
+   and the harness reports a null result for a strategy that was never tested.
+2. **`Math.random = seededRandom(...)`.** `benchmark-stage2.js:521` re-seeds it
+   after graph generation. Without that, the solver's random probes differ run to
+   run and two runs of identical code on an identical graph disagree — so a single
+   run measures the RNG, not the change.
+
+`trace-harness.js` does both; require it rather than rolling a new one.
+
+**Consequence worth stating plainly:** the two 80v positions in
+`~/Downloads/solver-graph-{18,30}-replay.json` are *not* stuck states. Over 25 seeds
+from the untouched position they solve 14/25 and 10/25 respectively. Any experiment
+that applies an intervention to one of them and reports "it solved" has measured a
+coin flip. See `ALGO_ARCHIVE.md` for what a valid comparison requires.

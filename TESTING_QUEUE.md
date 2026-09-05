@@ -28,17 +28,25 @@ form "apply X to this position, it solved" is reporting a coin flip.
 Pre-existing rung at `solver.js:8547`, gated behind `state.enableAnchoredShakeup !==
 true`, i.e. **off by default**. Stall-triggered explode-and-re-solve.
 
-| 90v, six seeds | solved |
-|---|---|
-| baseline | 13/120 `[0 2 0 3 5 3]` |
-| `ENABLE_ANCHORED_SHAKEUP=1` | **22/120** `[5 3 2 4 3 5]` |
+| 90v, six seeds | solved | per seed |
+|---|---|---|
+| baseline | 13/120 | `[0 2 0 3 5 3]` |
+| `ENABLE_ANCHORED_SHAKEUP=1` | 22/120 | `[5 3 2 4 3 5]` |
+| **shakeup + `DISPLACED_INTERVAL=3 DISPLACED_BATCH=1`** | **32/120** | `[7 6 5 9 2 3]` |
 
 Baseline reproduces the previously recorded 13/120 exactly, which is the harness
-validating itself. Five of six seeds improve or tie; seed 4 drops 5→3.
+validating itself.
 
-**This is the strongest available lead and it required no new code.** Next: find the
-right `anchoredShakeupStall` (default 30) and `anchoredShakeupMinNodes` (default 40),
-and measure at 60v where the baseline is 72.5%.
+**2.5x baseline, and neither half is new code** — the displaced rung landed earlier
+this session (`090a5fb`), the shakeup rung has been in the tree all along, switched
+off. They compose: shakeup alone +9, displaced alone +6 (measured earlier at
+19/120), both +19.
+
+Seed 4 is the exception in every arm — 5 baseline, 3 with shakeup, 2 with both. Worth
+looking at directly rather than averaging away.
+
+Next: tune `anchoredShakeupStall` (default 30) and `anchoredShakeupMinNodes` (default
+40), and measure at 60v against the 72.5% baseline.
 
 ### Repulsion bubble — rejected, do not revive as-is
 
@@ -78,8 +86,18 @@ touching this rung again.
 ## Open — not yet measured
 
 - **Dilation cascade at its own interval.** Unlike the post-barrier seeding, it does
-  fire: `DILATION_INTERVAL=20` produced 4696 cascade moves and took seed 12345 from
-  0/20 to 2/20. Six-seed run in progress; see below.
+  fire. Single seed (12345), where baseline solves 0/20:
+
+  | arm | solved | cascade moves | barrier transfers |
+  |---|---|---|---|
+  | baseline | 0/20 | 0 | 352 |
+  | `DILATION_INTERVAL=20` | 2/20 | 4,696 | 688 |
+  | `DILATION_INTERVAL=5` | 0/20 | 16,402 | **0** |
+
+  **Read the last column.** At `iv=5` the cascade drives barrier transfers to zero —
+  it consumes the budget the working strategies need. This is the partial-metering
+  lesson again: an unproductive strategy does not merely fail to help, it crowds out.
+  Any interval tuning must watch what it displaces, not just the solve count.
 - **Cascade accept criterion.** It judges with `stage1Rollout`, which is descent-only
   and blind to the enabling effect it exists to produce. Should roll out with the full
   ladder. This is the most likely reason it declines good opportunities.

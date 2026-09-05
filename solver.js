@@ -4795,6 +4795,9 @@
           state.activeStructuralPlan.type === 'stage1c-reset'
           ? 'stage1c-reset' :
         state.activeStructuralPlan &&
+          state.activeStructuralPlan.type === 'post-barrier-room'
+          ? 'post-barrier-room' :
+        state.activeStructuralPlan &&
           state.activeStructuralPlan.type === 'dilation-cascade'
           ? 'dilation-cascade' : 'stage2-proven-solve',
       search: {
@@ -8541,6 +8544,58 @@
     pendingResult = this.tryPendingFinisher(graph, state, count);
     if (pendingResult) return pendingResult;
 
+    // Post-barrier anisotropy follow-up. A barrier transfer lands its component
+    // at margin 0.005 past the barrier line -- pressed flat against it by
+    // construction -- so the region it just built is collapsed by design. Fire a
+    // room-making cascade at exactly that region, once per completed transfer.
+    //
+    // Deliberately AFTER the transfer rather than folded into it: barrier-edge
+    // works as it stands and previous attempts to re-engineer it for extra
+    // purposes did not. This leaves it untouched and cleans up behind it.
+    if (state.postBarrierRoom && state.lastStructuralPlan &&
+        state.lastStructuralPlan.type === 'anchor-break-barrier-transfer' &&
+        !state.activeStructuralPlan &&
+        state.postBarrierRoomDoneFor !== state.lastStructuralPlan.id) {
+      state.postBarrierRoomDoneFor = state.lastStructuralPlan.id;
+      var seed = (state.lastStructuralPlan.movableVertices || [])
+        .concat(state.lastStructuralPlan.separator || []);
+      if (seed.length >= 3) {
+        var room = profileSection('post-barrier-room', function() {
+          return suggestDilationCascade(graph, {
+            seedGroup: seed,
+            spreadFactor: state.dilationSpread,
+            roomFactor: state.dilationRoom,
+            decay: state.dilationDecay
+          });
+        });
+        state.lastPostBarrierRoom = room || null;
+        if (room) {
+          beginStructuralPlan(state, {
+            type: 'post-barrier-room',
+            objective: room.reason,
+            startedAtCrossings: count,
+            projectedFinalCrossings: room.finalCrossings,
+            movableVertices: room.component,
+            protectedVertices: room.component,
+            completionCondition: 'productive-handoff',
+            maxSteps: room.positions.length + 3,
+            baseMetrics: { crossings: count, anisotropy: room.anisotropyBefore },
+            projectedMetrics: {
+              peakCrossings: room.peakCrossings,
+              finalCrossings: room.finalCrossings,
+              anisotropy: room.anisotropyAfter
+            }
+          });
+          state.pendingStructuralMoves = room.positions.slice();
+          state.pendingStructuralReason = room.reason;
+          var rmove = takePendingStructuralMove(graph, state);
+          if (rmove) {
+            rmove.strategy = 'post-barrier-room';
+            return this.applyMove(graph, state, count, rmove, { attachPlan: false });
+          }
+        }
+      }
+    }
 
     // Anchored shakeup: stall-triggered "explode and re-solve". Advances an
     // ongoing shakeup (paying out make-room one vertex at a time, or holding the

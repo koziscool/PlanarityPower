@@ -220,6 +220,11 @@ function runPuzzle(index, sourceGraph, maxMoves) {
   if (process.env.DILATION_COST !== undefined) {
     state.dilationCostLimit = Number(process.env.DILATION_COST);
   }
+  // Post-barrier anisotropy follow-up: make room in the region a barrier
+  // transfer just built, once per completed transfer.
+  if (process.env.POST_BARRIER_ROOM === '1') {
+    state.postBarrierRoom = true;
+  }
   if (process.env.DILATION_SPREAD) {
     state.dilationSpread = Number(process.env.DILATION_SPREAD);
   }

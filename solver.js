@@ -4793,7 +4793,10 @@
           ? 'stage2-anchor-break-barrier-transfer' :
         state.activeStructuralPlan &&
           state.activeStructuralPlan.type === 'stage1c-reset'
-          ? 'stage1c-reset' : 'stage2-proven-solve',
+          ? 'stage1c-reset' :
+        state.activeStructuralPlan &&
+          state.activeStructuralPlan.type === 'dilation-cascade'
+          ? 'dilation-cascade' : 'stage2-proven-solve',
       search: {
         reason: state.pendingStructuralReason || null,
         projectedFinalCrossings: state.activeStructuralPlan
@@ -7282,6 +7285,260 @@
   // what any correct drawing needs. So this is a measured floor, not a threshold.
   var TARGET_ANISOTROPY = 0.325;
 
+  function suggestDilationCascade(graph, options) {
+    options = options || {};
+    var baseCrossings = intersections(graph.links);
+    if (baseCrossings === 0) return null;
+    var maxRatio = options.maxAnisotropy === undefined ? 0.30 : options.maxAnisotropy;
+    var decay = options.decay === undefined ? 0.6 : options.decay;
+    var maxRings = options.maxRings || 4;
+    var maxMoved = options.maxMoved || 30;
+    var cleanupSteps = options.cleanupSteps || 12;
+    var candidateLimit = options.candidateLimit || 3;
+    // Allow an override for tuning experiments, but the derived value is the default.
+    var spreadFactor = options.spreadFactor;
+
+    var idx = new Map();
+    for (var q = 0; q < graph.nodes.length; q++) idx.set(graph.nodes[q], q);
+    var lengths = graphEdgeLengths(graph);
+    var medianEdge = median(lengths) || 0.05;
+    // Scale everything to the spacing we are trying to fix, not to edge length.
+    // First cut used 1.6 x medianEdge as the bow amplitude: on a graph whose
+    // median nearest-neighbour spacing was 0.0089 that displaced vertices by 0.07,
+    // roughly eight times the local spacing, and took 6 crossings to a peak of
+    // 300. Amplitude has to be a small multiple of the spacing itself.
+    var nnList = [];
+    for (var nnI = 0; nnI < graph.nodes.length; nnI++) {
+      var nnBest = Infinity;
+      for (var nnJ = 0; nnJ < graph.nodes.length; nnJ++) {
+        if (nnI === nnJ) continue;
+        var nnDx = graph.nodes[nnI][0] - graph.nodes[nnJ][0];
+        var nnDy = graph.nodes[nnI][1] - graph.nodes[nnJ][1];
+        var nnD = Math.sqrt(nnDx * nnDx + nnDy * nnDy);
+        if (nnD < nnBest) nnBest = nnD;
+      }
+      if (nnBest < Infinity) nnList.push(nnBest);
+    }
+    var medianSpacing = median(nnList) || MIN_NODE_DIST;
+    var roomFactor = options.roomFactor === undefined ? 2.5 : options.roomFactor;
+
+    // --- an explicit seed group short-circuits the anisotropy search ---
+    // Used by the post-barrier follow-up: barrier-edge lands a component hard
+    // against the barrier at margin 0.005, so the vertices it just placed are
+    // pressed flat against a line by construction. Rather than hunting the whole
+    // graph for the flattest neighbourhood, aim the cascade at the region the
+    // transfer just created.
+    if (options.seedGroup && options.seedGroup.length >= 3) {
+      var seedPts = [];
+      for (var sg = 0; sg < options.seedGroup.length; sg++) {
+        var sn = graph.nodes[options.seedGroup[sg]];
+        if (sn) seedPts.push(sn);
+      }
+      var seedAxes = principalAxes(seedPts);
+      if (!seedAxes) return null;
+      var seedCore = { group: options.seedGroup.slice(), axes: seedAxes,
+                       ratio: seedAxes.ratio, dirty: 0 };
+      var seedBest = null, seedAttempts = [];
+      for (var ss = 0; ss < 2; ss++) {
+        var cand = runCascade(seedCore, ss === 0 ? 1 : -1);
+        if (cand) seedAttempts.push(cand);
+        if (cand && cand.accepted && (!seedBest || cand.score > seedBest.score)) {
+          seedBest = cand;
+        }
+      }
+      if (options.debug) {
+        return { cores: 1, attempts: seedAttempts, best: seedBest };
+      }
+      return seedBest;
+    }
+
+    // --- rank collapsed neighbourhoods, crossing-bearing ones first ---
+    var cores = [];
+    for (var i = 0; i < graph.nodes.length; i++) {
+      var neighbors = getNeighbors(graph, graph.nodes[i]);
+      if (neighbors.length + 1 < 4) continue;
+      var axes = principalAxes([graph.nodes[i]].concat(neighbors));
+      if (!axes || axes.ratio > maxRatio) continue;
+      var group = [i], dirty = 0;
+      for (var k = 0; k < neighbors.length; k++) {
+        var gi = idx.get(neighbors[k]);
+        if (gi !== undefined && group.indexOf(gi) < 0) group.push(gi);
+      }
+      for (var d2 = 0; d2 < group.length; d2++) {
+        if (graph.nodes[group[d2]].intersection) dirty++;
+      }
+      cores.push({ group: group, axes: axes, ratio: axes.ratio, dirty: dirty });
+    }
+    if (cores.length === 0) return null;
+    cores.sort(function(a, b) {
+      return (b.dirty > 0) - (a.dirty > 0) || a.ratio - b.ratio;
+    });
+    cores = cores.slice(0, candidateLimit);
+
+    var best = null;
+    var attempts = [];
+    for (var c = 0; c < cores.length; c++) {
+      for (var s = 0; s < 2; s++) {
+        var sign = s === 0 ? 1 : -1;
+        var candidate = runCascade(cores[c], sign);
+        if (candidate) attempts.push(candidate);
+        if (!candidate || !candidate.accepted) continue;
+        if (!best || candidate.score > best.score) best = candidate;
+      }
+    }
+    if (options.debug) return { cores: cores.length, attempts: attempts, best: best };
+    return best;
+
+    function runCascade(core, sign) {
+      var sim = cloneGraph(graph);
+      var moved = {};
+      var schedule = [];
+      var center = core.axes.center;
+
+      // Amplitude is DERIVED, not chosen. Two quantities decide it:
+      //
+      //   need      - how flat is this neighbourhood versus how flat a correct
+      //               drawing is? Measured on Tutte embeddings at n=80, a solved
+      //               planar drawing has median local anisotropy 0.325, against
+      //               ~0.58 for a scramble. So 0.325 is the target ratio, taken
+      //               from ground truth rather than picked. To reach ratio r with
+      //               major extent M the minor extent must be r*M, so the shortfall
+      //               is (0.325*M - current minor extent).
+      //
+      //   available - how far can the group actually move before it runs into
+      //               something? Distance from the group to the nearest vertex
+      //               outside it, less a margin.
+      //
+      // Take the smaller. Asking for more than is available guarantees damage;
+      // asking for less than is needed leaves the neighbourhood still collapsed.
+      var majorExtent = core.axes.minorExtent /
+        (core.axes.ratio > 1e-6 ? core.axes.ratio : 1e-6);
+      var need = Math.max(0, TARGET_ANISOTROPY * majorExtent - core.axes.minorExtent);
+      // NOTE: do not clamp this by locally-available space. First attempt did,
+      // and produced nothing at all -- in a jammed graph the nearest non-group
+      // vertex is about one median spacing away, so "available" is ~0 in exactly
+      // the situation the cascade exists to fix. Availability is what stops the
+      // ring PROPAGATION further out, not what limits the core; the core expands
+      // by what it needs and the cascade absorbs the consequences.
+      var amplitude = spreadFactor !== undefined
+        ? spreadFactor * medianSpacing : need;
+      if (amplitude < 0.25 * MIN_NODE_DIST) return null;
+      var minor = core.axes.minor;
+      var major = [-minor[1], minor[0]];
+
+      // Core: spread along its own long axis AND bow perpendicular to it. The bow
+      // is an absolute offset with a parabolic profile -- largest in the middle,
+      // zero at the ends -- so the ordering along the line survives while the set
+      // acquires real 2-D extent. This is the part that cannot be affine.
+      var tmax = 0, g;
+      for (g = 0; g < core.group.length; g++) {
+        var pn = graph.nodes[core.group[g]];
+        tmax = Math.max(tmax, Math.abs((pn[0] - center[0]) * major[0] +
+          (pn[1] - center[1]) * major[1]));
+      }
+      if (tmax < 1e-9) tmax = medianSpacing;
+      for (g = 0; g < core.group.length; g++) {
+        var node = graph.nodes[core.group[g]];
+        var dx = node[0] - center[0], dy = node[1] - center[1];
+        var t = (dx * major[0] + dy * major[1]) / tmax;
+        var bow = amplitude * Math.max(0, 1 - t * t) * sign;
+        var stretch = options.majorStretch === undefined ? 1.15 : options.majorStretch;
+        var nx = center[0] + major[0] * (t * tmax) * stretch + minor[0] * bow;
+        var ny = center[1] + major[1] * (t * tmax) * stretch + minor[1] * bow;
+        nx = Math.max(0.02, Math.min(0.98, nx));
+        ny = Math.max(0.02, Math.min(0.98, ny));
+        sim.nodes[core.group[g]][0] = nx;
+        sim.nodes[core.group[g]][1] = ny;
+        moved[core.group[g]] = true;
+        schedule.push({ index: core.group[g], x: nx, y: ny, ring: 0 });
+      }
+
+      // Rings: whoever is on the far end of an edge we just broke gets pushed
+      // radially outward from the core, less far each ring, until a ring lands
+      // somewhere with room or the amplitude decays out.
+      var frontier = core.group.slice();
+      for (var ring = 1; ring <= maxRings &&
+          schedule.length < maxMoved; ring++) {
+        amplitude *= decay;
+        if (amplitude < 0.25 * medianSpacing) break;
+        var next = [];
+        for (var fi = 0; fi < frontier.length; fi++) {
+          var fedges = getNodeEdges(sim, sim.nodes[frontier[fi]]);
+          for (var e = 0; e < fedges.length; e++) {
+            for (var L = 0; L < sim.links.length; L++) {
+              var other = sim.links[L];
+              if (other === fedges[e] || shareEndpoint(other, fedges[e])) continue;
+              if (!intersect(fedges[e], other)) continue;
+              var oa = idx.get(graph.nodes[sim.nodes.indexOf(other[0])]);
+              var a0 = sim.nodes.indexOf(other[0]), a1 = sim.nodes.indexOf(other[1]);
+              if (a0 >= 0 && !moved[a0] && next.indexOf(a0) < 0) next.push(a0);
+              if (a1 >= 0 && !moved[a1] && next.indexOf(a1) < 0) next.push(a1);
+            }
+          }
+        }
+        if (next.length === 0) break;
+        var placedThisRing = 0;
+        for (var n2 = 0; n2 < next.length && schedule.length < maxMoved; n2++) {
+          var vi = next[n2];
+          var vn = sim.nodes[vi];
+          var rx = vn[0] - center[0], ry = vn[1] - center[1];
+          var rl = Math.sqrt(rx * rx + ry * ry);
+          if (rl < 1e-9) continue;
+          // room check: if this vertex already has space, the wave stops here
+          var nearest = Infinity;
+          for (var o2 = 0; o2 < sim.nodes.length; o2++) {
+            if (o2 === vi) continue;
+            var ddx = sim.nodes[o2][0] - vn[0], ddy = sim.nodes[o2][1] - vn[1];
+            nearest = Math.min(nearest, Math.sqrt(ddx * ddx + ddy * ddy));
+          }
+          if (nearest > roomFactor * medianSpacing) { moved[vi] = true; continue; }
+          var px = Math.max(0.02, Math.min(0.98, vn[0] + rx / rl * amplitude));
+          var py = Math.max(0.02, Math.min(0.98, vn[1] + ry / rl * amplitude));
+          sim.nodes[vi][0] = px; sim.nodes[vi][1] = py;
+          moved[vi] = true;
+          schedule.push({ index: vi, x: px, y: py, ring: ring });
+          placedThisRing++;
+        }
+        if (placedThisRing === 0) break;
+        frontier = next;
+      }
+      if (schedule.length === 0) return null;
+
+      var peak = intersections(sim.links);
+      var rollout = stage1Rollout(sim, cleanupSteps);
+      var finalCrossings = rollout.finalCrossings;
+
+      // Judge the END state, on two terms. Crossings alone cannot see the benefit
+      // -- the point of dilation is to make later moves possible, not to reduce
+      // crossings now -- so the anisotropy has to be in the test too.
+      var anisoBefore = medianLocalAnisotropy(graph);
+      var anisoAfter = medianLocalAnisotropy(sim);
+      var accepted = finalCrossings <= baseCrossings && anisoAfter > anisoBefore;
+
+      return {
+        accepted: accepted,
+        strategy: 'dilation-cascade',
+        positions: schedule.map(function(m) {
+          return { index: m.index, x: m.x, y: m.y, mode: 'dilate-ring-' + m.ring };
+        }),
+        component: schedule.map(function(m) { return m.index; }),
+        baseCrossings: baseCrossings,
+        peakCrossings: peak,
+        finalCrossings: finalCrossings,
+        anisotropyBefore: anisoBefore,
+        anisotropyAfter: anisoAfter,
+        rings: schedule.length ? schedule[schedule.length - 1].ring : 0,
+        moved: schedule.length,
+        sign: sign,
+        score: (anisoAfter - anisoBefore) * 100 +
+          (baseCrossings - finalCrossings) * 2 - schedule.length * 0.05,
+        reason: 'dilate collapsed neighbourhood [' + core.group.join(',') +
+          '] and push the perimeter outward'
+      };
+    }
+  }
+
+  // Median axis ratio over every vertex's own neighbourhood. 1 = round, 0 = flat.
   function medianLocalAnisotropy(graph) {
     var vals = [];
     for (var i = 0; i < graph.nodes.length; i++) {
@@ -8284,6 +8541,7 @@
     pendingResult = this.tryPendingFinisher(graph, state, count);
     if (pendingResult) return pendingResult;
 
+
     // Anchored shakeup: stall-triggered "explode and re-solve". Advances an
     // ongoing shakeup (paying out make-room one vertex at a time, or holding the
     // three anchors while Stage 1 re-solves) or triggers a new one on a stall.
@@ -8386,8 +8644,54 @@
     //
     // Off by default (interval 0). Set state.displacedInterval = N to fire on
     // every Nth step; N large = occasional, N small = aggressive.
+    // Dilation: the counterpart to the displaced rung below. Fires on its own
+    // interval and queues a whole neighbourhood's worth of positions, drained one
+    // per step through the same queue the displaced rung uses. Off by default.
+    var dilationInterval = state.dilationInterval || 0;
+    if (dilationInterval > 0 &&
+        (!state.displacedQueue || state.displacedQueue.length === 0) &&
+        (state.totalMoves % dilationInterval) === 0) {
+      var dilation = profileSection('dilation-cascade', function() {
+        return suggestDilationCascade(graph, {
+          maxAnisotropy: state.dilationMaxAnisotropy,
+          decay: state.dilationDecay,
+          maxRings: state.dilationMaxRings
+        });
+      });
+      state.lastDilationSearch = dilation || null;
+      if (dilation) {
+        // A cascade damages its perimeter on purpose and is only judged on the
+        // end state, so it runs as a structural plan -- Stage 1 must not react to
+        // the intermediate geometry, exactly as for compaction and the transfers.
+        beginStructuralPlan(state, {
+          type: 'dilation-cascade',
+          objective: dilation.reason,
+          startedAtCrossings: count,
+          projectedFinalCrossings: dilation.finalCrossings,
+          movableVertices: dilation.component,
+          protectedVertices: dilation.component,
+          completionCondition: 'productive-handoff',
+          maxSteps: dilation.positions.length + 3,
+          baseMetrics: { crossings: count, anisotropy: dilation.anisotropyBefore },
+          projectedMetrics: {
+            peakCrossings: dilation.peakCrossings,
+            finalCrossings: dilation.finalCrossings,
+            anisotropy: dilation.anisotropyAfter,
+            rings: dilation.rings
+          }
+        });
+        state.pendingStructuralMoves = dilation.positions.slice();
+        state.pendingStructuralReason = dilation.reason;
+        var dmove = takePendingStructuralMove(graph, state);
+        if (dmove) {
+          dmove.strategy = 'dilation-cascade';
+          return this.applyMove(graph, state, count, dmove, { attachPlan: false });
+        }
+      }
+    }
+
     var displacedInterval = state.displacedInterval || 0;
-    if (displacedInterval > 0) {
+    if (displacedInterval > 0 || (state.displacedQueue && state.displacedQueue.length)) {
       var costLimit = state.displacedCostLimit === undefined
         ? 1 : state.displacedCostLimit;
 
@@ -9625,6 +9929,7 @@
   exports.suggestCascadeTriggerMove = suggestCascadeTriggerMove;
   exports.findAdaptiveMinimizeMove = findAdaptiveMinimizeMove;
   exports.findDisplacedVertexMove = findDisplacedVertexMove;
+  exports.suggestDilationCascade = suggestDilationCascade;
   exports.medianLocalAnisotropy = medianLocalAnisotropy;
   exports.createSolverController = createSolverController;
   exports.minimizeStep = minimizeStep;

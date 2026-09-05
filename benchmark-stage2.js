@@ -210,6 +210,22 @@ function runPuzzle(index, sourceGraph, maxMoves) {
   if (process.env.DISPLACED_BATCH) {
     state.displacedBatch = Number(process.env.DISPLACED_BATCH);
   }
+  // Dilation rung: expand collapsed neighbourhoods along their minor axis.
+  if (process.env.DILATION_INTERVAL) {
+    state.dilationInterval = Number(process.env.DILATION_INTERVAL);
+  }
+  if (process.env.DILATION_ANISO) {
+    state.dilationMaxAnisotropy = Number(process.env.DILATION_ANISO);
+  }
+  if (process.env.DILATION_COST !== undefined) {
+    state.dilationCostLimit = Number(process.env.DILATION_COST);
+  }
+  if (process.env.DILATION_SPREAD) {
+    state.dilationSpread = Number(process.env.DILATION_SPREAD);
+  }
+  if (process.env.DILATION_ROOM) {
+    state.dilationRoom = Number(process.env.DILATION_ROOM);
+  }
   if (process.env.ANCHORED_SHAKEUP_MIN) {
     state.anchoredShakeupMinNodes = Number(process.env.ANCHORED_SHAKEUP_MIN);
   }

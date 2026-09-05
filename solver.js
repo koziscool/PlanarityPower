@@ -7404,7 +7404,14 @@
     var peak = intersections(sim.links);
     var rollout = stage1Rollout(sim, cleanupSteps);
 
-    // collapse repeated moves of the same vertex to its final position
+    // Collapse repeated moves of the same vertex to its final position. This is
+    // what the controller consumes -- it pays out one vertex per step and has no
+    // use for the intermediate stops.
+    //
+    // `schedule` keeps the uncollapsed, ordered sequence, which is a different
+    // thing and worth keeping: it is the cascade actually propagating, pass by
+    // pass, and collapsing it makes a replay look like one instantaneous jump
+    // followed by a long repair. Anything visualising this should use `schedule`.
     var finalPos = {};
     for (var sIdx = 0; sIdx < schedule.length; sIdx++) finalPos[schedule[sIdx].index] = schedule[sIdx];
     var positions = Object.keys(finalPos).map(function(k) { return finalPos[k]; });
@@ -7412,6 +7419,7 @@
     return {
       strategy: 'repulsion-bubble',
       positions: positions,
+      schedule: schedule,
       component: positions.map(function(p) { return p.index; }),
       seed: seed,
       radius: R,

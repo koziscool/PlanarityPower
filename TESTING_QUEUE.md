@@ -1,0 +1,104 @@
+# Testing queue — state as of 2026-09-04
+
+What is measured, what is not, and what to run next. Written so a fresh session can
+execute rather than re-derive.
+
+## The rule that governs everything below
+
+**A harness that has not reproduced a benchmark number produces no evidence.**
+
+This was violated twice in one session and invalidated most of a day's conclusions.
+Use `trace-harness.js`, which does both of the things that were missed:
+
+- `solver.setDeterministicClock(true)` — without it the ladder runs on wall-clock
+  search budgets, which are far more generous than the metered ones. Everything
+  solves, every arm saturates, and differences vanish.
+- `Math.random = seededRandom(...)` — `benchmark-stage2.js:521` re-seeds after graph
+  generation. Without it, identical code on an identical graph disagrees run to run.
+
+**Corollary — do not use single positions as test cases.** The two 80v positions in
+`~/Downloads/solver-graph-{18,30}-replay.json` were treated as stuck states. Over 25
+seeds from the *untouched* position they solve 14/25 and 10/25. Any experiment of the
+form "apply X to this position, it solved" is reporting a coin flip.
+
+## Verified results
+
+### Anchored shakeup — the session's real finding
+
+Pre-existing rung at `solver.js:8547`, gated behind `state.enableAnchoredShakeup !==
+true`, i.e. **off by default**. Stall-triggered explode-and-re-solve.
+
+| 90v, six seeds | solved |
+|---|---|
+| baseline | 13/120 `[0 2 0 3 5 3]` |
+| `ENABLE_ANCHORED_SHAKEUP=1` | **22/120** `[5 3 2 4 3 5]` |
+
+Baseline reproduces the previously recorded 13/120 exactly, which is the harness
+validating itself. Five of six seeds improve or tie; seed 4 drops 5→3.
+
+**This is the strongest available lead and it required no new code.** Next: find the
+right `anchoredShakeupStall` (default 30) and `anchoredShakeupMinNodes` (default 40),
+and measure at 60v where the baseline is 72.5%.
+
+### Repulsion bubble — rejected, do not revive as-is
+
+`suggestRepulsionBubble` (`solver.js:7307`). Against matched random jitter, 25 seeds:
+
+| graph 30 | solved |
+|---|---|
+| untouched | 10/25 |
+| bubble | 23/25 |
+| random jitter, same vertices, same magnitude | **25/25** |
+| random jitter, *random* vertices elsewhere | **25/25** |
+
+Graph 18: 14 / 15 / 13 / 13 — nothing distinguishable.
+
+The bubble helps, and so does noise of the same size applied anywhere. Neither the
+radial structure nor the seeding at the crossings survives contact with the control.
+Kept in the tree because the density derivation is sound and reusable, but it is a
+perturbation dressed as geometry. **Any future perturbation strategy must be measured
+against matched random jitter, or it is not measured.**
+
+### Post-barrier room — cannot work at 90v, two compounding reasons
+
+`state.postBarrierRoom`, rung at `solver.js:8703`. Fires 0 times in 20 puzzles.
+
+1. **Under one opportunity per graph.** Three distinct `anchor-break-barrier-transfer`
+   *plans* across five 90v graphs. The 352 transfer *moves* the strategy counter shows
+   are moves within a plan; the rung keys on plan id, so "once per completed transfer"
+   is in practice at most once per graph.
+2. **The cascade declines all of them.** `suggestDilationCascade` returned null on
+   3 of 3 attempts at the post-barrier seed group.
+
+That second point is the informative one: the post-barrier region is the *best* case
+for a dilation cascade — collapsed by construction, membership known exactly, no
+search needed — and it still declines. Fix the cascade's accept criterion before
+touching this rung again.
+
+## Open — not yet measured
+
+- **Dilation cascade at its own interval.** Unlike the post-barrier seeding, it does
+  fire: `DILATION_INTERVAL=20` produced 4696 cascade moves and took seed 12345 from
+  0/20 to 2/20. Six-seed run in progress; see below.
+- **Cascade accept criterion.** It judges with `stage1Rollout`, which is descent-only
+  and blind to the enabling effect it exists to produce. Should roll out with the full
+  ladder. This is the most likely reason it declines good opportunities.
+- **Shakeup + displaced rung together.** Third arm of the 90v run.
+- **Shakeup at 60v**, against the 72.5% baseline.
+
+## Commands
+
+```sh
+cd power
+# firing rates for one seed, fast
+DILATION_INTERVAL=20 node benchmark-stage2.js 20 90 900 12345 --deterministic-clock
+
+# the real bar: six seeds
+for s in 12345 1 2 3 4 5; do
+  ENABLE_ANCHORED_SHAKEUP=1 node benchmark-stage2.js 20 90 900 $s --deterministic-clock
+done
+```
+
+Env knobs: `ENABLE_ANCHORED_SHAKEUP`, `ANCHORED_SHAKEUP_MIN`, `DILATION_INTERVAL`,
+`DILATION_ANISO`, `DILATION_SPREAD`, `DILATION_ROOM`, `POST_BARRIER_ROOM`,
+`DISPLACED_INTERVAL`, `DISPLACED_BATCH`, `STRUCTURAL_MAX_NODES`, `WORK_PER_MS`.

@@ -110,39 +110,33 @@ consumes the budget the working strategies need. This is the partial-metering le
 again: an unproductive strategy does not merely fail to help, it crowds out. Any
 interval tuning must watch what it displaces, not just its own solve count.
 
-### Composition is not additive — the central result
+### The reference configuration must include known wins
 
-Every strategy here is positive alone. They do not combine that way.
+**A proven-positive strategy belongs in the baseline.** Measuring a new strategy
+against a solver that is missing one is measuring it as a *substitute* rather than
+an addition, and the two give opposite answers. This was got wrong once and inverted
+a conclusion:
 
-| 90v, six seeds | solved | per seed |
+| 90v, six seeds | displaced **off** | displaced **on** |
 |---|---|---|
-| baseline | 13/120 | `[0 2 0 3 5 3]` |
-| dilation `iv=20` | 19/120 | `[2 4 0 5 3 5]` |
-| displaced `iv=3 b=1` | 19/120 | — |
-| shakeup | 22/120 | `[5 3 2 4 3 5]` |
-| **shakeup + displaced** | **32/120** | `[7 6 5 9 2 3]` |
-| **dilation + shakeup** | **13/120** | `[2 2 2 2 3 2]` |
+| nothing | 13/120 | 19/120 |
+| dilation `iv=20` | 19/120 | **17/120** |
+| shakeup | 22/120 | **32/120** |
+| dilation + shakeup | 13/120 | 19/120 |
 
-Shakeup + displaced composes: +9 and +6 separately, +19 together. Dilation + shakeup
-**destroys both**, landing exactly on baseline.
+Read the dilation row. Off-baseline it looks like +6; on-baseline it is **−2**, and it
+drags the best configuration from 32 down to 19. It never had independent value —
+it was standing in for the displaced rung, which does the same job (relocate
+badly-placed vertices) more cheaply and more selectively.
 
-**The per-seed spread is the tell.** `[2 2 2 2 3 2]` is nearly flat, where every other
-arm ranges from 0 to 9. That is not bad luck across graphs — it is every graph
-reaching the same mediocre place, which is what budget starvation looks like. Neither
-strategy gets enough metered work to finish what it starts.
+**Current best known configuration: `DISPLACED_INTERVAL=3 DISPLACED_BATCH=1
+ENABLE_ANCHORED_SHAKEUP=1` → 32/120**, against 13/120 with neither. Measure
+everything new on top of that.
 
-The distinguishing property is cost, not compatibility. Dilation is expensive (4,696
-cascade moves per 20 puzzles) and shakeup is expensive; the displaced rung is cheap.
-Two expensive strategies cannot share one budget.
-
-**Consequences for anything built next:**
-
-1. **Measure every pair, never assume additivity.** Single-strategy deltas do not
-   predict combined ones, in either direction.
-2. **Report what a strategy displaces.** `iv=5` dilation drove barrier transfers from
-   352 to 0; dilation+shakeup flattened the seed spread. Both are visible in the
-   strategy counters and invisible in the solve count alone.
-3. **A flat per-seed spread means starvation, not noise.** Check it before tuning.
+An earlier reading of the `displaced off` column as "two expensive strategies starve
+each other" was fitting a story to the wrong baseline. The flat per-seed spread that
+suggested starvation is real, but the cause is simpler: two mediocre strategies
+crowding out a good one that was not switched on.
 
 ## Open — not yet measured
 - **Cascade accept criterion.** It judges with `stage1Rollout`, which is descent-only

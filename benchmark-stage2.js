@@ -231,6 +231,10 @@ function runPuzzle(index, sourceGraph, maxMoves) {
   if (process.env.DILATION_ROOM) {
     state.dilationRoom = Number(process.env.DILATION_ROOM);
   }
+  // Refuse to fire the shakeup once the graph is close to done; see solver.js.
+  if (process.env.ANCHORED_SHAKEUP_MIN_CROSSINGS) {
+    state.anchoredShakeupMinCrossings = Number(process.env.ANCHORED_SHAKEUP_MIN_CROSSINGS);
+  }
   if (process.env.ANCHORED_SHAKEUP_MIN) {
     state.anchoredShakeupMinNodes = Number(process.env.ANCHORED_SHAKEUP_MIN);
   }

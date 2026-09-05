@@ -8556,6 +8556,18 @@
     var minNodes = state.anchoredShakeupMinNodes || opts.anchoredShakeupMinNodes || 40;
     if (N < minNodes) return null;
     if ((state.movesSinceCrossingProgress || 0) < (opts.anchoredShakeupStall || 30)) return null;
+    // Crossing floor. The stall counter is satisfied most reliably during the
+    // endgame grind -- picking at the last few crossings without improving the
+    // best -- which is exactly when flinging half the interior at the hull corners
+    // is worst. Measured on seed 2 at 90v: fired at 13 crossings, took the drawing
+    // to ~700, ended at 13. A round trip for nothing, +883 crossings charged to
+    // this strategy against +42 for the next worst.
+    //
+    // Default 0 preserves historical behaviour. Set state.anchoredShakeupMinCrossings
+    // to refuse to fire once the graph is close to done.
+    var minCrossings = state.anchoredShakeupMinCrossings ||
+      opts.anchoredShakeupMinCrossings || 0;
+    if (count < minCrossings) return null;
     if (state.anchoredShakeupAttemptedAtBestCrossings === state.bestCrossingCount) return null;
     state.anchoredShakeupAttemptedAtBestCrossings = state.bestCrossingCount;
 

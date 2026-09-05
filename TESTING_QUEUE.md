@@ -83,26 +83,47 @@ for a dilation cascade — collapsed by construction, membership known exactly, 
 search needed — and it still declines. Fix the cascade's accept criterion before
 touching this rung again.
 
+### Dilation cascade at its own interval — modest positive, keep
+
+Unlike the post-barrier seeding, it fires and it helps. Six seeds, 90v:
+
+| arm | solved | per seed |
+|---|---|---|
+| baseline | 13/120 | `[0 2 0 3 5 3]` |
+| `DILATION_INTERVAL=20` | **19/120** | `[2 4 0 5 3 5]` |
+
+Same magnitude as the displaced rung alone (19/120). Note it is *not* uniformly
+better — seed 12345 drops 5→2 relative to shakeup, and seed 2 stays at 0 — so it is
+a different set of graphs being unlocked, which is the argument for combining it
+rather than choosing between.
+
+The interval matters enormously. Single seed (12345), where baseline solves 0/20:
+
+| arm | solved | cascade moves | barrier transfers |
+|---|---|---|---|
+| baseline | 0/20 | 0 | 352 |
+| `DILATION_INTERVAL=20` | 2/20 | 4,696 | 688 |
+| `DILATION_INTERVAL=5` | 0/20 | 16,402 | **0** |
+
+**Read the last column.** At `iv=5` the cascade drives barrier transfers to zero — it
+consumes the budget the working strategies need. This is the partial-metering lesson
+again: an unproductive strategy does not merely fail to help, it crowds out. Any
+interval tuning must watch what it displaces, not just its own solve count.
+
 ## Open — not yet measured
 
-- **Dilation cascade at its own interval.** Unlike the post-barrier seeding, it does
-  fire. Single seed (12345), where baseline solves 0/20:
-
-  | arm | solved | cascade moves | barrier transfers |
-  |---|---|---|---|
-  | baseline | 0/20 | 0 | 352 |
-  | `DILATION_INTERVAL=20` | 2/20 | 4,696 | 688 |
-  | `DILATION_INTERVAL=5` | 0/20 | 16,402 | **0** |
-
-  **Read the last column.** At `iv=5` the cascade drives barrier transfers to zero —
-  it consumes the budget the working strategies need. This is the partial-metering
-  lesson again: an unproductive strategy does not merely fail to help, it crowds out.
-  Any interval tuning must watch what it displaces, not just the solve count.
+- **Dilation + shakeup together.** Running at time of writing; the three single
+  strategies are +6, +9, +6 over baseline and the two measured pairs compose, so the
+  question is whether all three do.
 - **Cascade accept criterion.** It judges with `stage1Rollout`, which is descent-only
   and blind to the enabling effect it exists to produce. Should roll out with the full
-  ladder. This is the most likely reason it declines good opportunities.
-- **Shakeup + displaced rung together.** Third arm of the 90v run.
-- **Shakeup at 60v**, against the 72.5% baseline.
+  ladder. This is the most likely reason it declines good opportunities — including
+  all 3 of 3 at the post-barrier seed.
+- **Shakeup tuning.** `anchoredShakeupStall` (default 30), `anchoredShakeupMinNodes`
+  (default 40). Never swept.
+- **Shakeup at 60v**, against the 72.5% baseline. All of the above is 90v only.
+- **Seed 4.** The exception in every arm — 5 baseline, 3 shakeup, 2 shakeup+displaced.
+  The only seed these strategies actively hurt. Worth looking at directly.
 
 ## Commands
 

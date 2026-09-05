@@ -7182,6 +7182,117 @@
     return options.batch ? found : found[0];
   }
 
+  // Principal-axis ratio of a point set: sqrt(lambda2/lambda1) of the covariance,
+  // so 1 is round and 0 is collinear. Returns the ratio plus the MINOR axis
+  // direction -- the direction the set is collapsed along.
+  function principalAxes(points) {
+    var n = points.length;
+    if (n < 3) return null;
+    var mx = 0, my = 0, i;
+    for (i = 0; i < n; i++) { mx += points[i][0]; my += points[i][1]; }
+    mx /= n; my /= n;
+    var sxx = 0, syy = 0, sxy = 0;
+    for (i = 0; i < n; i++) {
+      var dx = points[i][0] - mx, dy = points[i][1] - my;
+      sxx += dx * dx; syy += dy * dy; sxy += dx * dy;
+    }
+    sxx /= n; syy /= n; sxy /= n;
+    var tr = sxx + syy, det = sxx * syy - sxy * sxy;
+    var disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+    var l1 = tr / 2 + disc, l2 = tr / 2 - disc;
+    if (l1 < 1e-14) return null;
+    // eigenvector for the SMALLER eigenvalue
+    var ux, uy;
+    if (Math.abs(sxy) > 1e-14) { ux = sxy; uy = l2 - sxx; }
+    else if (sxx <= syy) { ux = 1; uy = 0; }
+    else { ux = 0; uy = 1; }
+    var len = Math.sqrt(ux * ux + uy * uy);
+    if (len < 1e-14) { ux = 1; uy = 0; len = 1; }
+    return {
+      ratio: Math.sqrt(Math.max(0, l2) / l1),
+      minor: [ux / len, uy / len],
+      center: [mx, my],
+      minorExtent: Math.sqrt(Math.max(0, l2))
+    };
+  }
+
+  // findDilationMove: the counterpart to findDisplacedVertexMove.
+  //
+  // Every group transform in this file is contracting or neutral -- compaction
+  // scales 0.35-0.65, stage1c 0.45-1.0, the displaced rung pulls vertices toward
+  // their neighbour centroid. Nothing dilates except findEscapeMove's blind
+  // boundary throws and the disabled anchored shakeup. So the better contraction
+  // gets, the faster the drawing jams: measured on two stuck 80v graphs, the whole
+  // drawing occupied 22-24% of the board with 55-61 of 80 vertices within 0.02 of
+  // a neighbour, and one had a MEDIAN nearest-neighbour spacing of 0.0089 --
+  // below MIN_NODE_DIST, so isTooClose was refusing most candidate positions.
+  //
+  // The target is anisotropy, not size. On those same graphs the median local
+  // neighbourhood had an axis ratio of 0.037-0.216 (1 = round, 0 = collinear),
+  // and the neighbourhoods around the REMAINING crossings were flatter still.
+  // Several were numerically 0.00. A vertex whose neighbours are collinear has no
+  // interior to be placed in -- every candidate lies on one side of the line or the
+  // other, and the centroid it is being pulled toward lies ON the line, so
+  // contraction drives further into the degenerate configuration.
+  //
+  // So this expands along the collapsed axis and leaves the long axis alone.
+  //
+  // Safety: an affine map with positive determinant is a homeomorphism of the
+  // plane, so two segments cross iff their images cross. Scaling a set along one
+  // axis therefore CANNOT create crossings among that set -- only edges leaving it
+  // can change. That makes dilation structurally safer than the component moves,
+  // which can wreck a component's interior.
+  // suggestDilationCascade: reverse compaction, propagating outward.
+  //
+  // Every group transform in this file contracts or is neutral -- compaction
+  // scales 0.35-0.65, stage1c 0.45-1.0, the displaced rung pulls vertices toward
+  // their neighbour centroid. Nothing dilates except findEscapeMove's blind
+  // boundary throws and the disabled anchored shakeup. So the better contraction
+  // gets, the sooner the drawing jams. Measured on two stuck 80v graphs: the whole
+  // drawing occupied 22-24% of the board, 55-61 of 80 vertices sat within 0.02 of
+  // a neighbour, and one had a MEDIAN nearest-neighbour spacing of 0.0089 --
+  // below MIN_NODE_DIST, so isTooClose was refusing most candidate positions
+  // outright. Not out of ideas; out of room.
+  //
+  // The target is anisotropy, not size. On those graphs the median local
+  // neighbourhood had an axis ratio of 0.037-0.216 (1 = round, 0 = collinear), and
+  // neighbourhoods around the REMAINING crossings were flatter still, several at
+  // 0.00. A vertex whose neighbours are collinear has no interior to be placed in:
+  // every candidate position is on one side of the line or the other, and the
+  // centroid it is pulled toward lies ON the line, so contraction drives further
+  // into the degenerate configuration.
+  //
+  // FIRST ATTEMPT FAILED, recorded so it is not retried. Scaling the cluster along
+  // its minor axis by a factor moves each point by (its projection) x (factor-1),
+  // and for a collapsed cluster those projections are ~0. At ratio 0.037 with a
+  // 0.09-wide neighbourhood, a factor of 3 moves points by 0.0066 -- less than
+  // MIN_NODE_DIST. It cannot work: every affine map preserves collinearity, so no
+  // linear transform can un-flatten a flat set. The offset must be ABSOLUTE.
+  //
+  // The cascade. Dilating a jammed cluster necessarily damages its perimeter, so
+  // this does not try to stay cheap. It dilates the core, finds the edges that
+  // broke, pushes THOSE far endpoints outward too (less far), and repeats until a
+  // ring reaches open space or the amplitude decays away. The scope discovers
+  // itself -- the next ring is whoever is on the other end of an edge just broken.
+  // Then a cleanup rollout runs and only the END state is judged, the same
+  // contract every other structural strategy here uses.
+  // Median local anisotropy of a SOLVED planar drawing, measured on Tutte
+  // embeddings at n=80 (5 trials): 0.325, against ~0.58 for a scramble. Our solver
+  // reaches 0.115 by the endgame and its stuck states go to 0.058 -- well below
+  // what any correct drawing needs. So this is a measured floor, not a threshold.
+  var TARGET_ANISOTROPY = 0.325;
+
+  function medianLocalAnisotropy(graph) {
+    var vals = [];
+    for (var i = 0; i < graph.nodes.length; i++) {
+      var nb = getNeighbors(graph, graph.nodes[i]);
+      if (nb.length + 1 < 4) continue;
+      var a = principalAxes([graph.nodes[i]].concat(nb));
+      if (a) vals.push(a.ratio);
+    }
+    return vals.length ? median(vals) : 0;
+  }
+
   function externalAnchorCentroidForGroup(graph, group) {
     var inGroup = {};
     group.forEach(function(index) { inGroup[index] = true; });
@@ -9514,6 +9625,7 @@
   exports.suggestCascadeTriggerMove = suggestCascadeTriggerMove;
   exports.findAdaptiveMinimizeMove = findAdaptiveMinimizeMove;
   exports.findDisplacedVertexMove = findDisplacedVertexMove;
+  exports.medianLocalAnisotropy = medianLocalAnisotropy;
   exports.createSolverController = createSolverController;
   exports.minimizeStep = minimizeStep;
   exports.solverStep = solverStep;

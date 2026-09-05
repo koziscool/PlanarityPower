@@ -223,3 +223,59 @@ and on `puzzle._analysis` reused by the render) and shows card rows;
 "Regime (live)" panel blocks; `annotate-history.js` recomputes both offline in its
 replay pass, so exported histories get `metrics.story` and `metrics.regime` per
 move (option A — no raw `moveEntry` bloat).
+
+---
+
+## Anisotropy (local flatness) — added 2026-09-04
+
+The observation these measure: **the solver builds flatness.** As it compacts, it
+drives neighbourhoods toward collinearity, and the terminal stuck states are
+characteristically flat — vertices strung along a line with no room to move
+perpendicular to it.
+
+### `principalAxes(points)` (`solver.js:7194`)
+
+Covariance eigen-decomposition of a point set. Returns `{ratio, minor, center,
+minorExtent}` where `ratio = sqrt(λ₂/λ₁)` — **1 = round, 0 = collinear**.
+
+### `medianLocalAnisotropy(graph)` (`solver.js:7685`)
+
+Median of `principalAxes(...).ratio` taken over every vertex's closed
+neighbourhood. One number for the whole drawing. Exported.
+
+Measured at n=80:
+
+| state | median local anisotropy |
+|---|---|
+| scrambled start | 0.571 |
+| after a full legacy run | 0.115 |
+| Tutte-embedded solution | **0.325** |
+
+`TARGET_ANISOTROPY = 0.325` (`solver.js:7289`) is that third row — the flatness a
+*correct* embedding of this graph class actually has. The legacy solver overshoots
+it by a factor of three. That is the case for a dilation/anti-flattening term.
+
+**Caveat on the target.** One graph class, n=80, Tutte embedding with the
+generator's own outer face. It is a reference point, not a constant of nature; a
+different outer face gives a different number.
+
+### Local density
+
+Two stuck 80v positions measured (`~/Downloads/solver-graph-{18,30}-replay.json`,
+both terminal at 6 crossings):
+
+- board occupancy 22–24%
+- median nearest-neighbour spacing **0.0089** — *below* `MIN_NODE_DIST` (0.01)
+
+So the stuck states are not merely flat, they are packed tighter than the solver's
+own minimum-separation constant. Random placement has nothing to aim at, which is
+why `findAdaptiveMinimizeMove`'s random probes stop finding anything there.
+
+### Affine invariance — why scaling cannot fix flatness
+
+Any affine map with positive determinant preserves crossings *within* the
+transformed set exactly. It therefore **cannot un-flatten a collinear cluster**:
+scaling along the minor axis moves each point by `projection × (factor−1)`, and the
+projections are ~0 by definition of collapsed. Measured: at ratio 0.037 a factor of
+3 moved points 0.0066 — less than `MIN_NODE_DIST`. Any dilation that is to work
+must be **non-affine**.

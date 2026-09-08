@@ -124,14 +124,43 @@ a conclusion:
 | shakeup | 22/120 | **32/120** |
 | dilation + shakeup | 13/120 | 19/120 |
 
-Read the dilation row. Off-baseline it looks like +6; on-baseline it is **−2**, and it
-drags the best configuration from 32 down to 19. It never had independent value —
-it was standing in for the displaced rung, which does the same job (relocate
-badly-placed vertices) more cheaply and more selectively.
+Read the dilation row. Off-baseline it looks like +6; on-baseline it is −2. But see
+the resolution section below before believing either number — **paired per seed,
+dilation is 3 up and 3 down, which is a null result, not a negative one.** What is
+supported is that its apparent +6 came from substituting for a switched-off displaced
+rung, not that it actively hurts.
 
 **Current best known configuration: `DISPLACED_INTERVAL=3 DISPLACED_BATCH=1
 ENABLE_ANCHORED_SHAKEUP=1` → 32/120**, against 13/120 with neither. Measure
 everything new on top of that.
+
+### What this protocol can and cannot resolve — read before reporting any delta
+
+20 puzzles x 6 seeds = 120 graphs at a ~16% solve rate:
+
+| | |
+|---|---|
+| 1 SE on a single arm | ~4.0/120 |
+| 1 SE on a difference | ~5.7/120 |
+| **resolvable at 2 SE** | **~11/120 and above** |
+
+Every arm measured so far, paired against displaced-only:
+
+| arm | total | per-seed diff | up/down | verdict |
+|---|---|---|---|---|
+| + shakeup | +13 | `[+3 +2 0 +7 0 +1]` | 4 / 0 | **real** |
+| + dilation | −2 | `[-3 +2 -3 +2 -1 +1]` | 3 / 3 | noise |
+| + dilation + shakeup | 0 | `[-3 -1 -3 -1 +4 +4]` | 2 / 4 | noise |
+
+Only the shakeup result clears the bar, and it clears it two ways — the total exceeds
+2 SE, and no seed regresses. The other two rows were reported as findings earlier in
+the session; they are not. A sum can be negative while the paired seeds split evenly,
+and that is a coin flip, not a verdict.
+
+**Consequence for the tuning work.** Parameter sweeps (`costLimit`, `minDisplacement`,
+the step fractions) will plausibly move things 3-5/120 — invisible here. Tuning needs
+more graphs per arm, 50 puzzles x 6 seeds rather than 20, or the sweep will produce
+noise that looks explainable.
 
 An earlier reading of the `displaced off` column as "two expensive strategies starve
 each other" was fitting a story to the wrong baseline. The flat per-seed spread that

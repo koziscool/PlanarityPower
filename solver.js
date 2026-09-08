@@ -6917,7 +6917,25 @@
     var count = intersections(graph.links);
     if (count === 0) return null;
 
-    var mainListLimit = options.mainListLimit || 18;
+    // Candidate coverage. The main list is the top-k dirty vertices by crossing
+    // involvement; everything else is never probed at all. Measured on the stuck
+    // terminal position of solver-graph-54 (80v, 178 crossings, 73 dirty
+    // vertices), where the default finds no move: the six vertices carrying the
+    // available descent rank 25th, 31st, 35th, 61st, 25th and 53rd by this score,
+    // so none is in the top 18. Widening the TARGET set on those same 18 vertices
+    // (144 global positions each) still finds nothing; widening the VERTEX list to
+    // all 73 with the ordinary cheap probes reaches 133. Coverage is the binding
+    // constraint at a plateau, not reach.
+    //
+    // Raising it does NOT buy solves: 90v, 20 puzzles x 6 seeds on top of the
+    // displaced config, 18/120 with every dirty vertex and 17/120 at 40, against
+    // 19/120 at the default -- both null. It does descend deeper (median failure
+    // minimum 136 -> 93, paired mean -29.7 +/- 11.1 over the same 120 graphs), so
+    // the extra descent is real and converts to nothing. Default 18 unchanged;
+    // set state.adaptiveMainListLimit to raise it, a large value means every
+    // dirty vertex.
+    var mainListLimit = options.mainListLimit ||
+      state.adaptiveMainListLimit || 18;
     var wideListLimit = options.wideListLimit || 12;
     var wideListInterval = options.wideListInterval || 8;
     var wideListMinVertices = options.wideListMinVertices || 70;

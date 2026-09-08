@@ -210,6 +210,11 @@ function runPuzzle(index, sourceGraph, maxMoves) {
   if (process.env.DISPLACED_BATCH) {
     state.displacedBatch = Number(process.env.DISPLACED_BATCH);
   }
+  // Adaptive-minimize candidate coverage: how many dirty vertices Stage 1 probes.
+  // Default 18. Large values mean every vertex involved in a crossing.
+  if (process.env.ADAPTIVE_MAIN_LIST) {
+    state.adaptiveMainListLimit = Number(process.env.ADAPTIVE_MAIN_LIST);
+  }
   // Dilation rung: expand collapsed neighbourhoods along their minor axis.
   if (process.env.DILATION_INTERVAL) {
     state.dilationInterval = Number(process.env.DILATION_INTERVAL);

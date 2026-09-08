@@ -32,7 +32,9 @@ One `step()` call returns at the first rung that produces a move. Rungs marked
 | 4 | `tryCleanAnchorBreak` | stall ≥ 8 (or ≥ 22 w/ weak nucleus), n ≤ 200 | barrier transfer plan |
 | 5 | `tryWideStage1` **OFF** | stall ≥ 8 | one wide-search greedy move |
 | 6 | region-compaction | stall ≥ 40, or ≥ 15 when count ≤ 20; **n ≤ 60** | compaction schedule |
+| 6a | dilation cascade **OFF** | `totalMoves % dilationInterval === 0`, displaced queue empty | ring-expansion plan |
 | **7** | **`findAdaptiveMinimizeMove`** | **always** | **one greedy move** |
+| **7′** | **displaced-centroid** **OFF** | `totalMoves % displacedInterval === 0`, or queue non-empty | **one near-free centroid pull** |
 | 8 | contained-triangle | count ≤ 15 | interior solve plan |
 | 9 | dominant-barrier | count ≤ 15 | component transfer plan |
 | 10 | anchored-centroid | always | one weighted-centroid move |
@@ -48,6 +50,10 @@ One `step()` call returns at the first rung that produces a move. Rungs marked
 | 19 | escape | always | one perturbation, ≤ +5 crossings |
 | 20 | give up | `stuckCount > stuckLimit` | `{stuck: true}` |
 
+**7′** is written above the `adaptive-minimize` call in the source, but it is not a
+rung *above* 7 in the ladder's sense — it is a peer of descent, interleaved on a
+clock. See below.
+
 ### The single most important structural fact
 
 **Rungs 1–6 run before greedy descent.** On a stall the controller restructures
@@ -59,6 +65,46 @@ just couldn't see it," is currently unhandled.
 Rung 6 also carries a `timeBudgetMs: 600` search — the most expensive in the file —
 and it runs *ahead of* the cheap descent probe. It is latched to once per crossing
 minimum, so this is not per-step, but the ordering is cost-inverted.
+
+### 6a and 7′ are different shapes, despite adjacent source lines
+
+Both were added after this map was first written and both appear above the
+`adaptive-minimize` call. That is where the resemblance ends, and the ladder
+position of one of them is misleading.
+
+| | 6a dilation (`:8878`) | 7′ displaced (`:8921`) |
+|---|---|---|
+| generator | `suggestDilationCascade` (`:7452`) | `findDisplacedVertexMove` (`:7125`) |
+| criterion | local anisotropy — expand a flattened neighbourhood | displacement from the neighbour centroid |
+| commits | `beginStructuralPlan`, drained later by rung 1 | `applyMove(..., {attachPlan: false})` |
+| shape | **a structural plan**, like rungs 6/8/9 | **a single move**, like rung 7 |
+| cost rule | projected by `stage1Rollout` before the plan starts | per-move cap, default ≤ +1 crossing, re-checked at play |
+| trigger | `totalMoves % N` | `totalMoves % N` |
+| default | off (interval 0) | off (interval 0) |
+
+**6a is a genuine ladder rung.** It builds a protected plan ahead of descent, and
+belongs with the 1–6 group.
+
+**7′ is not.** It is a peer of descent that alternates with it on a clock: on a tick
+it plays one queued move and returns, on every other step it falls through and rung
+7 runs normally. It never restructures and never protects anything. Reading it as
+"a rung tried before descent" gets the mental model backwards — it is the same kind
+of move as descent, chosen by a different criterion.
+
+That difference is the whole design. Its comment says why it is not a stall
+fallback: 91% of 60v states above 150 crossings have a free move cutting a sore
+thumb's incident dirty length by ≥15%, so a rung that fired only when descent was
+exhausted would never see that band.
+
+**Intent versus implementation for 6a.** The dilation cascade was conceived as a
+*late-stage* counterweight — displacement moves all contract, and one class of
+failure is a small crossing count in a drawing too tight to work in. As built it has
+no stage gate of any kind: the trigger is `state.totalMoves % N`, and
+`suggestDilationCascade` rejects only on `baseCrossings === 0`, so it fires at any
+nonzero count including the earliest, loosest states. Its vertex selection is by
+*local* anisotropy, which is a tightness signal but a local and stage-blind one. The
+measured null for dilation is therefore a null for periodic global dilation; the
+late-stage version described in the design has not been run.
 
 ---
 
@@ -151,6 +197,25 @@ That is a behaviour change and wants the benchmark, not just the fix.
 
 Note also that the `n <= 200` in that branch is redundant regardless — the guard at
 `:7697` already returned for `n > 200`.
+
+---
+
+## A second dead branch: `enableWideList` has no caller
+
+`findAdaptiveMinimizeMove` contains a whole second candidate pass (`:7003`), gated
+on `options.enableWideList`, which **defaults to false and is never set by anything**
+— not by the ladder, not by `tryWideStage1`, not by any test or UI. Confirmed by
+grep: `enableWideList` appears only at its own two definition lines.
+
+What it would do: re-rank the dirty vertices by `crossings ×
+clamp(lengthPressure,0.5,4) / sqrt(degree)` — a long-incident-edge weighting rather
+than pure crossing involvement — take the top `wideListLimit` (12), and probe them
+under the `adaptive-long-` prefix. Its own gate is `graph.nodes.length >=
+wideListMinVertices`, **default 70**, so it was written specifically for the sizes
+that now fail, and has never executed.
+
+Note this is distinct from rung 5 `tryWideStage1`, which is a different mechanism
+(same generator, wider options) and is off by a different switch.
 
 ---
 
@@ -256,6 +321,25 @@ Strategy share of committed moves, 4 graphs each, fixed clock:
 
 **Two families are ~92% of all moves at both sizes.** Everything else is a rounding
 error by volume — which does not make it unimportant, see below.
+
+Re-measured at 90v on the full benchmark protocol — 20 puzzles × 6 seeds = 120
+graphs, deterministic clock, harness validated by reproducing the recorded 13/120
+baseline and its per-seed `[0 2 0 3 5 3]`. Share of ~38,000 committed moves:
+
+| strategy | baseline | `DISPLACED_INTERVAL=3 DISPLACED_BATCH=1` |
+|---|---|---|
+| `anchored-centroid` | 28.6% | 20.7% |
+| `adaptive-*` (all) | 57.6% | 47.3% |
+| `displaced-centroid` | — | 16.9% |
+| barrier transfer | 9.1% | 10.7% |
+| escape (`escape-*`) | 4.1% | 3.9% |
+| `stage1c-reset` | 0.1% | 0.1% |
+| contained-triangle | 0.06% | 0.07% |
+| dominant-barrier | 0.02% | 0.03% |
+| finisher | 0.3% | 0.3% |
+
+The displaced rung takes 16.9% of all moves at interval 3 and displaces descent
+roughly one-for-one; barrier transfer is unchanged.
 
 ### The closers are <1% of moves and decide 43% of solves
 
@@ -416,9 +500,97 @@ watched.
 
 ---
 
+## The uphill inventory at 90v
+
+Rungs 6, 8, 9, 12, 13, 15, 16, 17 all license crossings to rise (see *How uphill
+moves are licensed*). Most of them cannot fire at 90v on a plateau, and the reasons
+are gates rather than failures:
+
+| rung | gate | at 90v, ~136 crossings |
+|---|---|---|
+| 6 region-compaction | `n <= 60` (`:8801`) | off by size |
+| 13 region-extension | `n <= 60` (`:9190`) | off by size |
+| 17 stage1c auto | `n <= 25` (`:9451`) | off by size |
+| 8 contained-triangle | `count <= 15` | dead |
+| 9 dominant-barrier | `count <= 15` | dead |
+| 12 stage2 restart | `count <= 15` | dead |
+| 15 anchor-break auto | `count <= 120`, once per solve ever | dead |
+| 16 high-crossing stage1c | 50 < count ≤ 250, stall ≥ 20, nucleus < 0.25 | live, 0.1% of moves |
+| 4 clean-anchor-break | `count <= 250`, `n <= 200` | live, ~10% of moves |
+| 19 escape | `improvement >= -5` | live, ~4% of moves |
+
+So on a 90v plateau the entire uphill capacity is **barrier transfer plus a ±5
+escape**. The escape allowance (`:6631`) is an absolute constant: 3% of the count at
+178 crossings, 25% at 20. It does not scale with `n` or with the crossing count.
+
+`solver-graph-54-replay.json` is the pure case — an 80v run that descends 5985 → 178
+and then thrashes 178↔181 for its last 15 moves, with **zero barrier transfers in
+the entire run**. Its whole uphill budget was the ±5 escape.
+
+Failure location, same 120-graph protocol:
+
+| failure minimum crossings | baseline | + displaced |
+|---|---|---|
+| 1–5 | 3 | 0 |
+| 6–12 | 4 | 4 |
+| 13–30 | 6 | 9 |
+| 31–80 | 15 | 14 |
+| **81+** | **79** | **74** |
+
+Median minimum for a failing run is 166 (baseline) / 136 (displaced), against
+~7,100 initial crossings at this size — i.e. failures complete ~98% of the descent
+and then plateau. Every failure stops as `stuck`, none at the 900-move cap. This corroborates
+the closer analysis above on a larger sample: the 90v wall is in the bulk phase, and
+the late-stage "tight endgame" case is ~3% of failures.
+
+---
+
+## Stage 1 candidate coverage is 18 of ~73
+
+`findAdaptiveMinimizeMove` ranks only vertices with a nonzero incident crossing count
+and keeps `mainListLimit` of them — **default 18** (`:6932`). On a plateau almost
+every vertex is dirty (73 of 80 in the position below), so ~75% of live candidates
+are never probed. Excluding *clean* vertices is sound — moving a vertex can only
+change the geometry of its own incident edges — but the cap is not about that.
+
+Measured on the terminal position of `solver-graph-54-replay.json` (80v, 178
+crossings, 73 dirty vertices), where the default finds no move at all:
+
+| candidate set | result |
+|---|---|
+| top-18 vertices, ~9 local targets (**the default**) | 178, no move |
+| top-18 vertices, 144 global grid targets | 178, no move |
+| **all 73 dirty vertices, ~9 local targets** | **178 → 133 in 19 moves** |
+| all 73 dirty vertices, 144 global grid targets | 178 → 169 in 6 moves |
+
+**Coverage is the binding constraint at a plateau; reach is not.** The six vertices
+carrying that descent rank 25th, 31st, 35th, 61st, 25th and 53rd of 73 by the main
+list's score, and 22nd, 24th, 33rd, 61st, 17th and 46th by the dead wide-list's
+`lengthScore`. Neither ranking surfaces them — both weight crossing involvement, and
+the available descent sits mid-pack. The moves themselves are long-range (0.12–0.27
+in the unit square), well outside `tryWideStage1`'s local radii of 0.04/0.08.
+
+This predicts, and the benchmark confirms, that rung 5 is a null: `ENABLE_WIDE_STAGE1=1`
+on top of the displaced config scores 19/120 `[2 4 2 2 5 4]` against the same config's
+19/120 `[4 4 5 2 2 2]` — paired difference 0. It raises the list 18 → 25 and adds
+probe reach, which is the axis that does not matter. It is also latched once per
+crossing minimum, while the descent above needed six consecutive moves.
+
+`state.adaptiveMainListLimit` (`:6932`, env `ADAPTIVE_MAIN_LIST`) exists to measure
+this; default 18 is unchanged. Raising it does **not** buy solves — 18/120 with every
+dirty vertex, 17/120 at 40, both null against 19/120 — but it does descend deeper:
+median failure minimum 136 → 93, paired mean −29.7 ± 11.1 across the 120 identical
+graphs. More search on the crossing landscape reaches a better position and converts
+none of it.
+
+---
+
 ## Currently inert
 
-- **Off by default:** anchored shakeup (3), wide Stage 1 (5), cascade trigger (14).
+- **Off by default:** anchored shakeup (3), wide Stage 1 (5), cascade trigger (14),
+  the dilation rung (6a), and the displaced-centroid peer (7′).
+- **Unreachable / no caller:** the `bad-nucleus` profile in `tryCleanAnchorBreak`,
+  and `enableWideList` inside `findAdaptiveMinimizeMove` — both above.
 - **Diagnostic only:** problem-child inversion (18) runs a 140 ms search at
   count ≤ 20 every time the count changes, stores the report on `state`, and
   **discards it**. Pure cost in headless runs.
@@ -439,8 +611,9 @@ good. What has drifted:
 - the controller does not consistently own applicability (see `SOLVER_AUDIT.md` §2
   on gates duplicated between rung and function);
 - retry policy, bookkeeping, and stall thresholds were each chosen locally;
-- the ordering is cost-inverted at rung 6, and the one rung meant to re-probe
-  descent before restructuring is disabled;
+- the ordering is cost-inverted at rung 6. The one rung meant to re-probe descent
+  before restructuring (5) is disabled — and switching it on is measurably a null,
+  because it widens probe reach rather than candidate coverage;
 - the give-up rule (`stuckLimit`) has never been tuned at the sizes now of
   interest, and is what ends 90v runs.
 

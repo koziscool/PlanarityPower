@@ -198,7 +198,9 @@ function runPuzzle(index, sourceGraph, maxMoves) {
     state.wideStage1Topological = Number(process.env.WIDE_TOPOLOGICAL);
   }
   // Displaced-vertex rung: fire on every Nth step. 0 (default) = off.
-  if (process.env.DISPLACED_INTERVAL) {
+  // Tested with !== undefined, not truthiness: now that the rung is on by default,
+  // DISPLACED_INTERVAL=0 has to be able to turn it off for a control arm.
+  if (process.env.DISPLACED_INTERVAL !== undefined) {
     state.displacedInterval = Number(process.env.DISPLACED_INTERVAL);
   }
   if (process.env.DISPLACED_MIN) {

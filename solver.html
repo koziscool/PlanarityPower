@@ -114,7 +114,7 @@
     <label>Speed: <input type="range" id="speed" min="1" max="100" value="70" style="width:100px"></label>
     <label><input type="checkbox" id="auto-add" checked> Auto-add replacements</label>
     <label><input type="checkbox" id="deterministic-clock"> Deterministic solver clock</label>
-    <label title="Pull the most-displaced vertices back toward their neighbour centroids: a burst of up to 8, every Nth step, each costing at most +1 crossing. 0 = off.">Displaced every: <input type="number" id="displaced-interval" value="20" min="0" max="50" style="width:45px"></label>
+    <label title="Pull the most-displaced vertices back toward their neighbour centroids, in bursts, when each costs at most +1 crossing. Seeded from the solver's own default; 0 = off.">Displaced every: <input type="number" id="displaced-interval" min="0" max="50" style="width:45px"></label>
     <button id="start-btn">Start</button>
     <button id="add-btn">+6 More</button>
     <button id="reset-btn">Clear All</button>
@@ -141,6 +141,17 @@
     var scramble = Solver.scramble;
     var solverStepCore = Solver.solverStep;
     var analyzeGraphState = Solver.analyzeGraphState;
+
+    // Seed the displaced control from the solver's own default so the UI, the
+    // benchmark and the code cannot drift apart again. Reading it live below
+    // still lets it be changed mid-run; 0 turns the rung off.
+    (function seedDisplacedControl() {
+      var el = document.getElementById('displaced-interval');
+      if (el && Solver.DISPLACED_DEFAULTS) {
+        el.value = Solver.DISPLACED_DEFAULTS.interval;
+      }
+    })();
+
     var computeProgressMetrics = Solver.computeProgressMetrics;
     var createStoryState = Solver.createStoryState;
     var updateStoryMetrics = Solver.updateStoryMetrics;
@@ -439,13 +450,14 @@
       
       // Use shared solver step from solver.js
       puzzle.solverState = puzzle.solverState || {};
-      // Read live so the interval can be changed mid-run. Note this defaults ON
-      // here and in interactive.html, but stays OFF headless -- benchmark-stage2
-      // needs DISPLACED_INTERVAL=20 DISPLACED_BATCH=8 to match what the UIs show.
+      // Read live so the interval can be changed mid-run. The field was seeded
+      // from Solver.DISPLACED_DEFAULTS at startup and the batch is not set here at
+      // all, so an untouched UI now runs exactly what headless runs. Previously
+      // the UIs hardcoded 20/8 while headless had the rung off, which meant what
+      // was watched and what was benchmarked were different algorithms.
       var displacedInput = document.getElementById('displaced-interval');
       puzzle.solverState.displacedInterval =
         displacedInput ? (Number(displacedInput.value) || 0) : 0;
-      puzzle.solverState.displacedBatch = 8;
       var result = solverStepCore(graph, puzzle.solverState);
       
       if (result.done) {

@@ -403,6 +403,12 @@
   
   // Check if position is too close to any other node
   var MIN_NODE_DIST = 0.01; // minimum distance between nodes (~4 pixels)
+
+  // Displaced-rung defaults, named so solver.html and interactive.html can seed
+  // their controls from them rather than hardcoding their own. They previously
+  // hardcoded 20/8 while headless ran with the rung off entirely, so what was
+  // watched and what was benchmarked were different algorithms.
+  var DISPLACED_DEFAULTS = { interval: 4, batch: 4 };
   
   function isTooClose(graph, node, x, y) {
     for (var j = 0; j < graph.nodes.length; j++) {
@@ -8875,8 +8881,17 @@
     // once, median best cut 42%. A rung that only fires when descent is exhausted
     // would almost never see that band. So it takes every Nth step instead.
     //
-    // Off by default (interval 0). Set state.displacedInterval = N to fire on
-    // every Nth step; N large = occasional, N small = aggressive.
+    // ON by default at interval 4, batch 4. Set state.displacedInterval = N to
+    // change it; N large = occasional, N small = aggressive, 0 = off.
+    //
+    // Note what interval 4 with batch 4 means mechanically: the queue refills only
+    // when it is empty AND totalMoves % 4 === 0, and drains one move per step. A
+    // refill at step t therefore drains at t, t+1, t+2, t+3 and empties at t+4 --
+    // itself a multiple of 4 -- so it refills again immediately. With batch >=
+    // interval the rung runs on essentially every step and ordinary descent only
+    // gets the steps where a queued move fails its staleness re-check. That is a
+    // different regime from "a burst every Nth move", which is what batch <
+    // interval gives.
     // Dilation: the counterpart to the displaced rung below. Fires on its own
     // interval and queues a whole neighbourhood's worth of positions, drained one
     // per step through the same queue the displaced rung uses. Off by default.
@@ -8923,7 +8938,8 @@
       }
     }
 
-    var displacedInterval = state.displacedInterval || 0;
+    var displacedInterval = state.displacedInterval === undefined
+      ? DISPLACED_DEFAULTS.interval : state.displacedInterval;
     if (displacedInterval > 0 || (state.displacedQueue && state.displacedQueue.length)) {
       var costLimit = state.displacedCostLimit === undefined
         ? 1 : state.displacedCostLimit;
@@ -8935,7 +8951,7 @@
           return findDisplacedVertexMove(graph, {
             minDisplacement: state.displacedMinDisplacement,
             costLimit: costLimit,
-            batch: state.displacedBatch || 8
+            batch: state.displacedBatch || DISPLACED_DEFAULTS.batch
           });
         }) || [];
       }
@@ -10162,6 +10178,7 @@
   exports.suggestCascadeTriggerMove = suggestCascadeTriggerMove;
   exports.findAdaptiveMinimizeMove = findAdaptiveMinimizeMove;
   exports.findDisplacedVertexMove = findDisplacedVertexMove;
+  exports.DISPLACED_DEFAULTS = DISPLACED_DEFAULTS;
   exports.suggestDilationCascade = suggestDilationCascade;
   exports.suggestRepulsionBubble = suggestRepulsionBubble;
   exports.medianLocalAnisotropy = medianLocalAnisotropy;

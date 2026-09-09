@@ -180,7 +180,7 @@
       <label><input type="checkbox" id="show-numbers"> Show vertex #</label>
       <label><input type="checkbox" id="pause-on-escape" checked> Pause on escape</label>
       <label><input type="checkbox" id="deterministic-clock"> Deterministic solver clock</label>
-      <label title="Pull the most-displaced vertex back toward its neighbour centroid every Nth step, when it costs at most +1 crossing. 0 = off.">Displaced every: <input type="number" id="displaced-interval" value="20" min="0" max="50" style="width:45px"></label>
+      <label title="Pull the most-displaced vertices back toward their neighbour centroids, in bursts, when each costs at most +1 crossing. Seeded from the solver's own default; 0 = off.">Displaced every: <input type="number" id="displaced-interval" min="0" max="50" style="width:45px"></label>
       <span id="status"></span>
     </div>
   </div>
@@ -272,6 +272,17 @@
     var scramble = Solver.scramble;
     var getNeighbors = Solver.getNeighbors;
     var solverStepCore = Solver.solverStep;
+
+    // Seed the displaced control from the solver's own default so the UI, the
+    // benchmark and the code cannot drift apart again. Reading it live below
+    // still lets it be changed mid-run; 0 turns the rung off.
+    (function seedDisplacedControl() {
+      var el = document.getElementById('displaced-interval');
+      if (el && Solver.DISPLACED_DEFAULTS) {
+        el.value = Solver.DISPLACED_DEFAULTS.interval;
+      }
+    })();
+
     var minimizeStepCore = Solver.minimizeStep;
     var analyzeGraphState = Solver.analyzeGraphState;
     var computeProgressMetrics = Solver.computeProgressMetrics;
@@ -542,8 +553,7 @@
         var displacedInput = document.getElementById('displaced-interval');
         puzzle.solverState.displacedInterval =
           displacedInput ? (Number(displacedInput.value) || 0) : 0;
-        puzzle.solverState.displacedBatch = 8;
-        result = solverStepCore(graph, puzzle.solverState);
+          result = solverStepCore(graph, puzzle.solverState);
       }
       
       if (result.done) {
@@ -1536,6 +1546,15 @@
       // its first hundred moves, while ours sits near 2x from start to finish.
       // Lower is more localized. Valid right after intersections(), which
       // analyzeGraphState has just run.
+      //
+      // Absolute lengths are shown alongside the ratios, in x units -- fractions
+      // of the unit square, so a single edge is bounded by sqrt(2) ~ 1.414 while
+      // the ratios are unbounded. The ratios are the frame-comparable form (raw
+      // lengths confound with global contraction of the drawing), but medianClean
+      // is a poor denominator to read THROUGH: clean edges cannot all be long,
+      // because long edges start crossing each other and stop being clean. So the
+      // denominator is nearly saturated, and movement in a ratio is mostly
+      // movement in the dirty numerator. Show both and let the eye decide.
       var dirtyBlock = '';
       if (graph && Solver.dirtyEdgeStats) {
         var de = Solver.dirtyEdgeStats(graph);
@@ -1544,6 +1563,18 @@
           '<div class=\"metric-row\"><span class=\"metric-label\">Dirty edges</span>' +
             '<span class=\"metric-value\">' + de.dirtyCount + ' / ' +
             (de.dirtyCount + de.cleanCount) + '</span></div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">med dirty (abs)</span>' +
+            '<span class=\"metric-value\">' + de.medianDirty.toFixed(3) +
+            '</span></div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">med clean (abs)</span>' +
+            '<span class=\"metric-value\">' + de.medianClean.toFixed(3) +
+            '</span></div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">max dirty (abs)</span>' +
+            '<span class=\"metric-value\">' + de.maxDirty.toFixed(3) +
+            '</span></div>' +
+          '<div class=\"metric-row\"><span class=\"metric-label\">total dirty (abs)</span>' +
+            '<span class=\"metric-value\">' + de.sumDirty.toFixed(2) +
+            '</span></div>' +
           '<div class=\"metric-row\"><span class=\"metric-label\">med dirty / med clean</span>' +
             '<span class=\"metric-value\">' + de.medianDirtyRatio.toFixed(2) +
             'x</span></div>' +

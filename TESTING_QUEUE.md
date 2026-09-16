@@ -1,4 +1,4 @@
-# Testing queue — state as of 2026-09-04
+# Testing queue — state as of 2026-09-16
 
 What is measured, what is not, and what to run next. Written so a fresh session can
 execute rather than re-derive.
@@ -166,6 +166,54 @@ An earlier reading of the `displaced off` column as "two expensive strategies st
 each other" was fitting a story to the wrong baseline. The flat per-seed spread that
 suggested starvation is real, but the cause is simpler: two mediocre strategies
 crowding out a good one that was not switched on.
+
+## Open bug that casts doubt on two results above
+
+`stage2-anchor-break-barrier-transfer` places multiple component vertices at
+bit-identical coordinates — see `CONTROLLER_MAP.md`, "The transfer collapses component
+vertices onto one point." Under this protocol it affects **11/20 runs at 90v and 16/20
+at 60v**, mean 7-9 vertices collapsed per affected run. Not fixed.
+
+It does not make crossing counts lie and does not prevent solving (12 of 16 affected 60v
+runs solved). What it does is corrupt the input to every geometric heuristic, and hide
+most of the worst region from the viewer.
+
+**Two entries above were measured against it and should be re-read in that light:**
+
+- **Repulsion bubble — rejected.** Designed and demonstrated on graphs 18 and 30, which
+  have 24 and 14 vertices collapsed by this bug. Its "make room" premise was aimed at
+  coincident geometry, not crowded geometry.
+- **Dilation cascade — null.** Same two motivating positions. Its amplitude is derived
+  from median nearest-neighbour spacing, which a stack drives toward zero, and its
+  selector is local anisotropy, which a stack maximises. So it was both mis-scaled and
+  mis-aimed by the artifact.
+
+Neither should be revived until the transfer is fixed and the motivating positions are
+re-derived from non-degenerate runs.
+
+## Reference configuration changed 2026-09-08
+
+`solver.js` now defaults `displacedInterval` to 4 and `displacedBatch` to 4
+(`DISPLACED_DEFAULTS`), and both UIs seed from that export. **"Baseline" in the tables
+above means displacement OFF and now requires `DISPLACED_INTERVAL=0`** — a bare run is a
+displacement arm. No benchmark number exists for 4/4; the recorded figures are off
+(13/120) and interval 3 batch 1 (19/120).
+
+### Two arms measured 2026-09-08, both null
+
+Paired against `DISPLACED_INTERVAL=3 DISPLACED_BATCH=1` (19/120), 90v, 6 seeds:
+
+| arm | solved | paired total | verdict |
+|---|---|---|---|
+| `+ ENABLE_WIDE_STAGE1=1` | 19/120 `[2 4 2 2 5 4]` | 0 | noise |
+| `+ ADAPTIVE_MAIN_LIST=40` | 17/120 | −2 | noise |
+| `+ ADAPTIVE_MAIN_LIST=999` | 18/120 | −1 | noise |
+
+Coverage is not worthless, it just does not convert: with every dirty vertex probed, the
+median failure minimum drops 136 → 93 (paired mean −29.7 ± 11.1, n=120). More search on
+the crossing landscape reaches a better position and buys no solves. See
+`CONTROLLER_MAP.md`, "Stage 1 candidate coverage is 18 of ~73," for why reach is the
+wrong axis and coverage the right one.
 
 ## Open — not yet measured
 - **Cascade accept criterion.** It judges with `stage1Rollout`, which is descent-only

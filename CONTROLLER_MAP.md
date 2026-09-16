@@ -365,6 +365,100 @@ the bulk phase, which is barrier-edge and centroid.
 
 ---
 
+## The transfer collapses component vertices onto one point
+
+**Open bug, not fixed.** `stage2-anchor-break-barrier-transfer` — the workhorse rung,
+36% of moves at 60v and ~10% at 90v — routinely places several component vertices at
+*bit-identical* coordinates.
+
+### Mechanism
+
+`anchorBreakTransferPositions` (`:2572`) places each component vertex at the centroid
+of its neighbours **already on the target side**:
+
+```js
+if (points.length === 0) points.push(simBarrier[0], simBarrier[1]);
+var target = centroid(points);            // -> the barrier midpoint
+...
+target = [target[0] + normal[0]*needed, target[1] + normal[1]*needed];
+```
+
+The first vertex moved has no target-side neighbours, so it falls back to the barrier
+endpoints and lands at the midpoint pushed out by `margin`. Then it cascades: the next
+chain member *is* adjacent to the one just placed, so its target-side neighbour set is
+that single vertex, its centroid is that same point, its `signedDistance` already equals
+`margin`, `needed` is 0, and it gets no push. Every subsequent member of a connected
+chain lands on the identical point.
+
+Nothing catches it, because `takePendingStructuralMove` (`:4769`, the rung-1 drain)
+applies `position.x, position.y` verbatim. **Structural plans are the only move path in
+the file that never calls `isTooClose`.**
+
+### Measured
+
+Replays in `~/Downloads`, final position:
+
+| replay | final crossings | distinct positions | pairs under MIN_NODE_DIST |
+|---|---|---|---|
+| 14 (90v) | 310 | 90/90 | 6 |
+| 54 | 178 | 80/80 | 0 |
+| 30 | 6 | 66/80 | 30 |
+| 18 | 6 | 56/80 | 124 |
+| 2 | 2 | 65/80 | 90 |
+| 214 | 2 | 70/80 | 61 |
+| 66 | 0 | 70/80 | 36 |
+| 50 | 0 | 71/80 | 111 |
+
+Attribution is total: in graphs 18 and 30, **every** vertex lost to coincidence traces
+to `stage2-anchor-break-barrier-transfer` (27 and 14 respectively). The only two clean
+replays are exactly the two where transfers never ran — graph 54 made zero transfers in
+its entire run, graph 14 never descended far enough to trigger one.
+
+Under the benchmark protocol (deterministic clock on, 20 puzzles, seed 12345):
+
+| | runs ending degenerate | mean vertices collapsed | of those, solved |
+|---|---|---|---|
+| 90v | 11/20 (55%) | 8.6 | 1 of 11 |
+| 60v | **16/20 (80%)** | 7.1 | **12 of 16** |
+
+### What it does and does not break
+
+**It does not make the crossing count lie.** Jittering the coincident vertices of the
+solved graph-50 position apart by up to 5e-3 leaves it at 0 crossings across every
+trial. The topology is genuinely planar; the drawing is degenerate.
+
+**It does not prevent solving.** 12 of 16 affected 60v runs solved. Whatever else this
+is, it is not simply fatal — and it may be load-bearing, since collapsing a chain to a
+point trivially removes the crossings among its members.
+
+**What it corrupts is every geometric heuristic's input.** A stack of 8 drags the
+neighbour centroid of anything adjacent to it, reads as maximally collapsed to
+`medianLocalAnisotropy`, contributes zero-length edges to `dirtyEdgeStats`, and wrecks
+the nearest-neighbour spacing that `suggestDilationCascade` uses as its amplitude scale.
+The comments at `:7258` and `:7284` already record the symptom — "below MIN_NODE_DIST, so
+isTooClose was refusing most candidate positions" — without tracing the cause.
+
+**And it corrupts the view.** Eight vertices render as one dot, so `interactive.html` —
+the lead human-in-the-loop workflow, and the project's whole legibility premise — has
+been showing a picture that omits most of the vertices in the worst region.
+
+### Consequence for prior work
+
+Replays 18 and 30, the two "stuck at 6 crossings in a drawing too tight to work in"
+positions that motivated **both** the dilation cascade and the repulsion bubble, have 24
+and 14 vertices collapsed by this. That tightness was not a property of hard instances.
+Both strategies were built against an artifact and both measured as nulls.
+
+### Fix sketch, not applied
+
+Give the fallback a per-vertex target rather than the shared midpoint — spread along the
+barrier, or offset by each vertex's own position — and have `takePendingStructuralMove`
+reject or nudge a scheduled position violating `MIN_NODE_DIST`. Re-run the 6-seed arms
+after: the transfer is 36% of moves at 60v, so the change is not cosmetic, and it could
+move solve rate in either direction.
+
+---
+
 ## The component BFS floods a whole side
 
 `sameSideSeedComponentsFromSeeds` has exactly two stopping conditions: the neighbour

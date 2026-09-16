@@ -7312,151 +7312,696 @@
   // what any correct drawing needs. So this is a measured floor, not a threshold.
   var TARGET_ANISOTROPY = 0.325;
 
-  // suggestRepulsionBubble: inflate a region until its vertices have room.
+  // suggestRepulsionBubble: a small charge at a chosen point, pushing everything
+  // nearby a little way out.
   //
-  // A pressure wave, not a search. Seeded at a point -- by default the centroid of
-  // the crossing-involved vertices, since that is where room is actually needed --
-  // it pushes everything nearby radially outward, then keeps pushing whoever gets
-  // shoved into until the displaced vertices find space.
+  // The displacement field is the whole design. Peak amplitude sits AT the centre
+  // and decays to exactly zero at `radius`:
   //
-  // The inflation amount is DERIVED, not chosen. If the bubble holds k vertices
-  // inside radius R, and the drawing as a whole carries D vertices per unit area,
-  // then the radius those k vertices are "entitled" to is sqrt(k / (pi*D)). Expand
-  // to that. A region at the graph's average density does not move at all; a
-  // region packed three times tighter than average expands until it isn't.
+  //     r  ->  r + amplitude * (1 - r/radius)
   //
-  // Radial ordering is preserved (the map is monotone in r about the seed), so the
-  // inflation itself is well behaved; what it can break is edges leaving the
-  // bubble, which is what the relaxation afterwards is for.
+  // Two properties follow. It is monotone in r whenever amplitude < radius, so no
+  // two vertices swap radial order and none can pass through another. And the
+  // field is continuous at the boundary -- a vertex sitting at `radius` does not
+  // move at all -- so there is no discontinuity for edges to be dragged across.
+  //
+  // This is deliberately NOT the homothety in suggestKnotDilation, which is kept
+  // alongside it. A homothety multiplies distance from the centre, so it moves the
+  // OUTERMOST members of its set furthest and leaves everything beyond the set
+  // untouched: a few vertices thrown a long way. Measured on graph 42, that was 41
+  // of 60 vertices scaled 3x and 810 crossings at peak. A charge does the reverse
+  // -- many vertices moved slightly, hardest at the centre, nothing at the rim --
+  // which is what "make a little room here" actually looks like.
+  //
+  // Coincident vertices sit exactly at r = 0 with no direction to be pushed along,
+  // so each stack is fanned to evenly spaced angles first. That is the case this
+  // has to handle: the barrier transfer leaves stacks routinely.
   function suggestRepulsionBubble(graph, options) {
     options = options || {};
-    var baseCrossings = intersections(graph.links);
-    if (baseCrossings === 0) return null;
-    var maxPasses = options.maxPasses || 6;
-    var cleanupSteps = options.cleanupSteps || 40;
     var n = graph.nodes.length;
+    if (n < 3) return null;
+    var baseCrossings = intersections(graph.links);
 
-    // --- seed: where are the crossings? ---
-    var seed = options.seedPoint;
-    var dirty = [];
-    for (var i = 0; i < n; i++) if (graph.nodes[i].intersection) dirty.push(i);
-    if (!seed) {
-      if (dirty.length === 0) return null;
-      var sx = 0, sy = 0;
-      for (var d = 0; d < dirty.length; d++) {
-        sx += graph.nodes[dirty[d]][0]; sy += graph.nodes[dirty[d]][1];
+    // Peak displacement at the centre, and the distance at which it reaches zero.
+    var amplitude = options.amplitude === undefined
+      ? 1.5 * MIN_NODE_DIST : options.amplitude;
+    // Falloff radius. 10x amplitude was far too wide: on graph 170 that put 20 of
+    // the 44 moved vertices in the outer band getting pushed 0.0017 -- a sixth of
+    // MIN_NODE_DIST, invisible on screen, but still recorded as moves and still
+    // disturbing structure. The nearest vertices should move, and mostly only
+    // those. 4x keeps the charge local.
+    var radius = options.radius === undefined ? 4 * amplitude : options.radius;
+    // And do not record a move too small to see or to matter.
+    var minPush = options.minPush === undefined ? 0.2 * amplitude : options.minPush;
+    if (amplitude >= radius) radius = amplitude * 1.5;   // keep the map monotone
+    var cleanupSteps = options.cleanupSteps === undefined ? 40 : options.cleanupSteps;
+    var keepFraction = options.keepFraction === undefined ? 0.75 : options.keepFraction;
+    var i, v;
+
+    // --- centre: chosen, and fixed for the whole operation ---
+    var centre;
+    if (options.centrePoint) {
+      centre = [options.centrePoint[0], options.centrePoint[1]];
+    } else {
+      var seedIndex = options.seedVertex;
+      if (seedIndex === undefined) {
+        var counts = getCrossingCounts(graph);
+        var bestSeed = -1, bestCrowd = -1, bestTie = -1;
+        for (i = 0; i < n; i++) {
+          var crowd = 0;
+          for (v = 0; v < n; v++) {
+            if (v === i) continue;
+            if (pointDistance(graph.nodes[i], graph.nodes[v]) < 2 * MIN_NODE_DIST) crowd++;
+          }
+          if (crowd > bestCrowd || (crowd === bestCrowd && counts[i] > bestTie)) {
+            bestCrowd = crowd; bestTie = counts[i]; bestSeed = i;
+          }
+        }
+        if (bestSeed < 0) return null;
+        seedIndex = bestSeed;
       }
-      seed = [sx / dirty.length, sy / dirty.length];
+      centre = [graph.nodes[seedIndex][0], graph.nodes[seedIndex][1]];
+      options = Object.create(options);
+      options.seedVertex = seedIndex;
     }
-
-    // --- radius: enclose the crossing-involved vertices ---
-    var R = options.radius;
-    if (!R) {
-      R = 0;
-      for (var d2 = 0; d2 < dirty.length; d2++) {
-        var ddx = graph.nodes[dirty[d2]][0] - seed[0];
-        var ddy = graph.nodes[dirty[d2]][1] - seed[1];
-        R = Math.max(R, Math.sqrt(ddx * ddx + ddy * ddy));
-      }
-      R = Math.max(R, 3 * MIN_NODE_DIST);
-    }
-
-    // --- global density, from the drawing's own bounding box ---
-    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (var b = 0; b < n; b++) {
-      minX = Math.min(minX, graph.nodes[b][0]); maxX = Math.max(maxX, graph.nodes[b][0]);
-      minY = Math.min(minY, graph.nodes[b][1]); maxY = Math.max(maxY, graph.nodes[b][1]);
-    }
-    var area = Math.max(1e-6, (maxX - minX) * (maxY - minY));
-    var density = n / area;
-
-    var inside = [], radii = [];
-    for (var v = 0; v < n; v++) {
-      var vx = graph.nodes[v][0] - seed[0], vy = graph.nodes[v][1] - seed[1];
-      var r = Math.sqrt(vx * vx + vy * vy);
-      if (r <= R) { inside.push(v); radii.push(r); }
-    }
-    if (inside.length < 3) return null;
-
-    var entitled = Math.sqrt(inside.length / (Math.PI * density));
-    if (entitled <= R * 1.02) return null;      // already at or above average density
-    var inflate = entitled / R;
 
     var sim = cloneGraph(graph);
     var schedule = [];
-    function place(index, x, y) {
-      x = Math.max(0.02, Math.min(0.98, x));
-      y = Math.max(0.02, Math.min(0.98, y));
+    var movedSet = {}, movedOrder = [];
+
+    function clamp01(t) { return Math.max(0.02, Math.min(0.98, t)); }
+    function place(index, x, y, mode, extra) {
       sim.nodes[index][0] = x; sim.nodes[index][1] = y;
-      schedule.push({ index: index, x: x, y: y, mode: 'bubble' });
+      var e = { index: index, x: x, y: y, mode: mode };
+      if (extra) for (var k in extra) if (extra.hasOwnProperty(k)) e[k] = extra[k];
+      schedule.push(e);
+      if (!movedSet[index]) { movedSet[index] = true; movedOrder.push(index); }
     }
 
-    // --- pass 1: inflate ---
-    for (var q = 0; q < inside.length; q++) {
-      var vi = inside[q], rr = radii[q];
-      if (rr < 1e-9) continue;                   // vertex at the seed stays put
-      var scale = 1 + (inflate - 1) * (1 - rr / R);   // full push at the centre, none at the rim
-      var ux = (graph.nodes[vi][0] - seed[0]) / rr;
-      var uy = (graph.nodes[vi][1] - seed[1]) / rr;
-      place(vi, seed[0] + ux * rr * scale, seed[1] + uy * rr * scale);
+    // --- fan any stack sitting on the centre, so the field has a direction ---
+    var atCentre = [];
+    for (i = 0; i < n; i++) {
+      if (pointDistance(sim.nodes[i], centre) < 1e-9) atCentre.push(i);
     }
-
-    // --- further passes: whoever got crowded gets pushed on ---
-    var target = options.targetSpacing || (2 * MIN_NODE_DIST);
-    for (var pass = 1; pass < maxPasses; pass++) {
-      var moved = 0;
-      for (var a = 0; a < n; a++) {
-        var nearest = Infinity, nx = 0, ny = 0;
-        for (var c = 0; c < n; c++) {
-          if (c === a) continue;
-          var cdx = sim.nodes[a][0] - sim.nodes[c][0];
-          var cdy = sim.nodes[a][1] - sim.nodes[c][1];
-          var cd = Math.sqrt(cdx * cdx + cdy * cdy);
-          if (cd < nearest) { nearest = cd; nx = cdx; ny = cdy; }
-        }
-        if (nearest >= target || nearest < 1e-9) continue;
-        // push directly away from whoever is crowding it, just far enough
-        var push = (target - nearest);
-        place(a, sim.nodes[a][0] + nx / nearest * push,
-                 sim.nodes[a][1] + ny / nearest * push);
-        moved++;
+    if (atCentre.length > 1) {
+      var fanR = Math.min(amplitude, MIN_NODE_DIST * 1.2);
+      for (var f = 0; f < atCentre.length; f++) {
+        var fa = 2 * Math.PI * f / atCentre.length;
+        place(atCentre[f], clamp01(centre[0] + Math.cos(fa) * fanR),
+                           clamp01(centre[1] + Math.sin(fa) * fanR),
+              'bubble-fan', { stackSize: atCentre.length });
       }
-      if (moved === 0) break;
+    }
+
+    // --- the charge ---
+    var inRange = [];
+    for (i = 0; i < n; i++) {
+      var d0 = pointDistance(sim.nodes[i], centre);
+      if (d0 < radius) inRange.push({ index: i, r: d0 });
+    }
+    if (inRange.length < 2) return null;
+    // Nearest first, which is what a charge looks like. Ordering is purely
+    // cosmetic here: every vertex is pushed exactly once and its destination is a
+    // function of its ORIGINAL radius, so the final positions are identical
+    // whichever way round this runs. It only changes the intermediate frames a
+    // replay shows -- and outermost-first made the wave read inward, backwards.
+    inRange.sort(function(a, b) { return a.r - b.r; });
+    for (i = 0; i < inRange.length; i++) {
+      var it = inRange[i];
+      if (it.r < 1e-9) continue;                     // still exactly at the centre
+      var push = amplitude * (1 - it.r / radius);
+      if (push < minPush) continue;
+      var ux = (sim.nodes[it.index][0] - centre[0]) / it.r;
+      var uy = (sim.nodes[it.index][1] - centre[1]) / it.r;
+      var nr = it.r + push;
+      place(it.index, clamp01(centre[0] + ux * nr), clamp01(centre[1] + uy * nr),
+            'bubble-charge', {
+              fromRadius: it.r, toRadius: nr, pushed: push,
+              falloff: 1 - it.r / radius
+            });
     }
     if (schedule.length === 0) return null;
+    var peakCrossings = intersections(sim.links);
 
-    var peak = intersections(sim.links);
-    var rollout = stage1Rollout(sim, cleanupSteps);
+    // --- cleanup that may not give the room back ---
+    function respectsRoom(index, x, y) {
+      var floor = keepFraction * amplitude;
+      var own = Infinity;
+      for (var k0 = 0; k0 < n; k0++) {
+        if (k0 === index) continue;
+        var d = pointDistance(sim.nodes[index], sim.nodes[k0]);
+        if (d < own) own = d;
+      }
+      var ordinary = Math.min(floor, own);
+      for (var k = 0; k < n; k++) {
+        if (k === index) continue;
+        var need = movedSet[k] ? Math.min(floor, ordinary === 0 ? floor : floor) : ordinary;
+        var dx = x - sim.nodes[k][0], dy = y - sim.nodes[k][1];
+        if (dx * dx + dy * dy < need * need) return false;
+      }
+      return true;
+    }
+    for (var s2 = 0; s2 < cleanupSteps; s2++) {
+      var current = intersections(sim.links);
+      if (current === 0) break;
+      var cc2 = getCrossingCounts(sim);
+      var best = null;
+      for (var idx = 0; idx < n; idx++) {
+        if (cc2[idx] === 0) continue;
+        var node = sim.nodes[idx];
+        var nb = getNeighbors(sim, node);
+        var targets = [];
+        if (nb.length) {
+          var cx = 0, cy = 0;
+          for (var q2 = 0; q2 < nb.length; q2++) { cx += nb[q2][0]; cy += nb[q2][1]; }
+          cx /= nb.length; cy /= nb.length;
+          targets.push([cx, cy], [(node[0] + cx) / 2, (node[1] + cy) / 2]);
+        }
+        for (var dir = 0; dir < 8; dir++) {
+          var a2 = Math.PI * 2 * dir / 8;
+          targets.push([node[0] + Math.cos(a2) * amplitude, node[1] + Math.sin(a2) * amplitude]);
+        }
+        for (var t2 = 0; t2 < targets.length; t2++) {
+          var tx = clamp01(targets[t2][0]), ty = clamp01(targets[t2][1]);
+          if (!respectsRoom(idx, tx, ty)) continue;
+          var delta = evaluateMoveDelta(sim, node, tx, ty, current);
+          if (delta >= 0) continue;
+          if (!best || delta < best.delta) best = { index: idx, x: tx, y: ty, delta: delta };
+        }
+      }
+      if (!best) break;
+      place(best.index, best.x, best.y, 'bubble-cleanup', { crossingDelta: best.delta });
+    }
 
-    // Collapse repeated moves of the same vertex to its final position. This is
-    // what the controller consumes -- it pays out one vertex per step and has no
-    // use for the intermediate stops.
-    //
-    // `schedule` keeps the uncollapsed, ordered sequence, which is a different
-    // thing and worth keeping: it is the cascade actually propagating, pass by
-    // pass, and collapsing it makes a replay look like one instantaneous jump
-    // followed by a long repair. Anything visualising this should use `schedule`.
     var finalPos = {};
-    for (var sIdx = 0; sIdx < schedule.length; sIdx++) finalPos[schedule[sIdx].index] = schedule[sIdx];
+    for (var s3 = 0; s3 < schedule.length; s3++) finalPos[schedule[s3].index] = schedule[s3];
     var positions = Object.keys(finalPos).map(function(k) { return finalPos[k]; });
+    var displaced = positions.map(function(p) {
+      return pointDistance([p.x, p.y], graph.nodes[p.index]);
+    }).sort(function(a, b) { return a - b; });
 
     return {
       strategy: 'repulsion-bubble',
       positions: positions,
       schedule: schedule,
-      component: positions.map(function(p) { return p.index; }),
-      seed: seed,
-      radius: R,
-      entitledRadius: entitled,
-      inflate: inflate,
-      insideCount: inside.length,
+      component: movedOrder.slice(),
+      centre: centre,
+      seedVertex: options.seedVertex,
+      amplitude: amplitude,
+      radius: radius,
+      minPush: minPush,
+      movedCount: movedOrder.length,
+      inRangeCount: inRange.length,
+      fannedAtCentre: atCentre.length > 1 ? atCentre.length : 0,
       baseCrossings: baseCrossings,
-      peakCrossings: peak,
-      finalCrossings: rollout.finalCrossings,
-      anisotropyBefore: medianLocalAnisotropy(graph),
-      anisotropyAfter: medianLocalAnisotropy(sim),
-      reason: 'inflate ' + inside.length + ' vertices around the crossing centroid ' +
-        'from r=' + R.toFixed(3) + ' to r=' + entitled.toFixed(3)
+      peakCrossings: peakCrossings,
+      finalCrossings: intersections(sim.links),
+      medianDisplacement: displaced.length ? displaced[Math.floor(displaced.length / 2)] : 0,
+      maxDisplacement: displaced.length ? displaced[displaced.length - 1] : 0,
+      reason: 'charge at (' + centre[0].toFixed(3) + ',' + centre[1].toFixed(3) +
+        '): ' + movedOrder.length + ' vertices, peak push ' + amplitude.toFixed(3) +
+        ' decaying to zero at ' + radius.toFixed(3)
+    };
+  }
+
+  // suggestKnotDilation: make room at a congested point by pushing outward,
+  // then keep pushing whoever gets shoved into, then clean up WITHOUT giving the
+  // room back.
+  //
+  // Contract: when this fires it always does the visible thing -- the vertices
+  // near the seed end up at least `clearance` apart from it, and the cleanup that
+  // follows is forbidden from undoing that. Whether it helps the solve is a
+  // separate question for the caller. This is the compaction contract in reverse.
+  //
+  // Four steps, each of which the previous version got wrong:
+  //
+  //   1. SEED locally -- the most congested vertex, not the centroid of every
+  //      crossing in the drawing. The old radius enclosed every dirty vertex,
+  //      which in any messy state is the whole graph, so its density test compared
+  //      the drawing to itself and refused to fire (measured: 0/40, 4/42, 1/41 and
+  //      4/41 sampled positions across four replays).
+  //   2. PUSH to an absolute clearance. The old profile was r -> r*(1 + (a)(1-r/R)),
+  //      which is exactly r at r = R: the rim was pinned by construction, so the
+  //      bubble never actually grew. Measured on graph 30 move 259, the rim vertex
+  //      moved +0.0000 and the median displacement was +0.003, a third of
+  //      MIN_NODE_DIST. It also inverted radial order 28 times while claiming to be
+  //      monotone.
+  //   3. STEER. A vertex is pushed along the ray from the seed, but may turn up to
+  //      `arcDegrees` either way to find the landing spot with the most room. Pure
+  //      radial pushing has nowhere to go when the neighbourhood is already full.
+  //   4. CLEAN UP UNDER CONSTRAINT. The old version handed the result to
+  //      stage1Rollout, which pulls vertices toward their neighbour centroids --
+  //      i.e. straight back into the hole it had just dug. Cleanup here rejects any
+  //      move that brings a displaced vertex back within `keepFraction` of the
+  //      clearance it was given.
+  //
+  // Coincident vertices are the case this handles that a scaling map cannot: with
+  // two vertices at the same point there is no direction to expand along, so the
+  // push directions are spread deterministically by index instead.
+  function suggestKnotDilation(graph, options) {
+    options = options || {};
+    var n = graph.nodes.length;
+    if (n < 3) return null;
+    var baseCrossings = intersections(graph.links);
+
+    // TWO distances, not one. `clearance` is the room we promise to keep; the push
+    // overshoots to `expand` = clearance * expandFactor and the cleanup is then
+    // free to claw back anything above `clearance`.
+    //
+    // With a single distance the two constraints collide: pushing to 0.020 and
+    // then forbidding cleanup from going below 0.018 leaves a 0.002 band to
+    // manoeuvre in, so cleanup is frozen and every crossing the push created
+    // stays. Overshooting gives it somewhere to work. Dilate wide, settle narrow.
+    var clearance = options.clearance === undefined
+      ? 2 * MIN_NODE_DIST : options.clearance;
+    var expandFactor = options.expandFactor === undefined ? 3 : options.expandFactor;
+    var expand = options.expand === undefined ? clearance * expandFactor : options.expand;
+    var cycles = options.cycles === undefined ? 4 : options.cycles;
+    var arc = (options.arcDegrees === undefined ? 60 : options.arcDegrees) *
+      Math.PI / 180;
+    var arcSteps = options.arcSteps === undefined ? 9 : options.arcSteps;
+    var cleanupSteps = options.cleanupSteps === undefined ? 12 : options.cleanupSteps;
+    var cleanupBetweenCycles = options.cleanupBetweenCycles !== false;
+    var keepFraction = options.keepFraction === undefined ? 0.9 : options.keepFraction;
+    var maxMoved = options.maxMoved || 40;
+    // How far out the push is allowed to search, in multiples of `clearance`.
+    var radiusSteps = options.radiusSteps === undefined ? 10 : options.radiusSteps;
+    var radiusStep = options.radiusStep === undefined ? 0.35 : options.radiusStep;
+    // Where the bubble is centred. 'cluster' (default) expands about the centroid
+    // of the congested knot the seed belongs to; 'seed' expands about the seed
+    // vertex itself. The centre is FIXED either way -- it is the one thing the
+    // caller gets to choose, and letting it wander devalues choosing it well.
+    //
+    // The difference is not cosmetic. Measured on graph 170 seeded at v56, which
+    // sits at the edge of its cluster rather than in it: pushing every nearby
+    // vertex clear of v56 translated the sixteen-vertex set by 0.0245, which is
+    // 1.2x the room the operation was trying to create. The bubble slid off its
+    // seed instead of opening around it. Expanding about the knot's own centroid
+    // cannot do that -- a uniform radial expansion about a point preserves that
+    // point's centroid by construction.
+    var centreMode = options.centreMode || 'cluster';
+    var i, v;
+
+    // --- seed: the most congested vertex ---
+    var seedIndex = options.seedVertex;
+    if (seedIndex === undefined) {
+      var counts = getCrossingCounts(graph);
+      var bestSeed = -1, bestCrowd = -1, bestTie = -1;
+      for (i = 0; i < n; i++) {
+        var crowd = 0;
+        for (v = 0; v < n; v++) {
+          if (v === i) continue;
+          if (pointDistance(graph.nodes[i], graph.nodes[v]) < clearance) crowd++;
+        }
+        if (crowd > bestCrowd ||
+            (crowd === bestCrowd && counts[i] > bestTie)) {
+          bestCrowd = crowd; bestTie = counts[i]; bestSeed = i;
+        }
+      }
+      if (bestCrowd <= 0) {
+        // Nothing is congested. Fall back to the worst offender so an explicit
+        // call still does something, but report that there was no crowding.
+        for (i = 0; i < n; i++) if (counts[i] > bestTie) { bestTie = counts[i]; bestSeed = i; }
+        if (bestSeed < 0) return null;
+      }
+      seedIndex = bestSeed;
+    }
+
+    var sim = cloneGraph(graph);
+    var schedule = [];
+    var movedSet = {};
+    var movedOrder = [];
+    var peakCrossings = baseCrossings;
+    var fallbackCount = 0;
+    // A homothety only preserves lines if nothing is clamped to the board edge.
+    var clampedByBox = 0;
+
+    function clamp01(t) { return Math.max(0.02, Math.min(0.98, t)); }
+
+    function nearestOther(exceptIndex, x, y) {
+      var best = Infinity;
+      for (var k = 0; k < n; k++) {
+        if (k === exceptIndex) continue;
+        var dx = x - sim.nodes[k][0], dy = y - sim.nodes[k][1];
+        var d = Math.sqrt(dx * dx + dy * dy);
+        if (d < best) best = d;
+      }
+      return best;
+    }
+
+    function place(index, x, y, mode, extra) {
+      sim.nodes[index][0] = x;
+      sim.nodes[index][1] = y;
+      var entry = { index: index, x: x, y: y, mode: mode };
+      if (extra) for (var k in extra) if (extra.hasOwnProperty(k)) entry[k] = extra[k];
+      schedule.push(entry);
+      if (!movedSet[index]) { movedSet[index] = true; movedOrder.push(index); }
+    }
+
+    // Push `victim` away from `anchor` to exactly `clearance`, allowed to turn up
+    // to `arc` either way, choosing the landing spot with the most elbow room.
+    // Ties and near-ties prefer straight out, so the move stays explicable.
+    function pushFrom(anchorIndex, victimIndex, spreadRank, spreadTotal) {
+      var ax = sim.nodes[anchorIndex][0], ay = sim.nodes[anchorIndex][1];
+      var dx = sim.nodes[victimIndex][0] - ax, dy = sim.nodes[victimIndex][1] - ay;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      var baseAngle;
+      if (d < 1e-9) {
+        // Coincident with the anchor: no direction exists, so fan them out evenly.
+        baseAngle = 2 * Math.PI * spreadRank / Math.max(1, spreadTotal);
+      } else {
+        baseAngle = Math.atan2(dy, dx);
+      }
+      // Search radius as well as angle. Pushing every victim to exactly
+      // `clearance` from the anchor lands them all on one small circle: k
+      // vertices on a circle of radius C are only 2*pi*C/k apart, which for 20
+      // victims at C = 0.02 is 0.006 -- less than a third of the clearance we
+      // just claimed to create. Measured on graph 42 before this was fixed:
+      // achieved separation 5.4e-3 against an 0.018 target. So go outward until
+      // there is genuinely room, and take the SMALLEST radius that works, which
+      // keeps the disturbance as small as the geometry allows.
+      var floor = keepFraction * expand;
+      var best = null, fallback = null;
+      for (var ring = 0; ring < radiusSteps; ring++) {
+        var radius = expand * (1 + ring * radiusStep);
+        for (var s = 0; s < arcSteps; s++) {
+          var t = arcSteps === 1 ? 0 : (-1 + 2 * s / (arcSteps - 1));
+          var angle = baseAngle + t * arc;
+          var x = clamp01(ax + Math.cos(angle) * radius);
+          var y = clamp01(ay + Math.sin(angle) * radius);
+          var room = nearestOther(victimIndex, x, y);
+          var candidate = { x: x, y: y, room: room, turn: t * arc, radius: radius };
+          // Best-effort record in case no radius ever clears the floor.
+          if (!fallback || room > fallback.room) fallback = candidate;
+          if (room < floor) continue;
+          // Within a ring, prefer room but charge for turning so a straight push
+          // wins a tie and the move stays explicable.
+          var score = room - Math.abs(t) * 0.25 * expand;
+          if (!best || score > best.score) {
+            candidate.score = score;
+            best = candidate;
+          }
+        }
+        if (best) break;   // smallest radius that clears the floor wins
+      }
+      if (!best && fallback) fallback.usedFallback = true;
+      return best || fallback;
+    }
+
+    // Cleanup that is not allowed to give the room back. A displaced vertex must
+    // stay at least keepFraction * clearance from everything; any other vertex
+    // must stay that far from every displaced one.
+    function respectsRoom(index, x, y) {
+      var floor = keepFraction * clearance;
+      // Two different obligations, and an earlier version conflated them by
+      // skipping the test whenever neither vertex had been pushed yet. That let
+      // cleanup drop an untouched vertex 0.0165 from another untouched one and
+      // then enrol it in the moved set, so the bubble reported a violation it had
+      // created during its own repair.
+      //
+      //   - Against a vertex the bubble deliberately gave room to: never come
+      //     within the floor. This is the room we are here to protect.
+      //   - Against any other vertex: never make this mover's own clearance worse
+      //     than it already was, and never worse than the floor. Demanding the
+      //     full floor unconditionally would freeze cleanup entirely in a drawing
+      //     that is already jammed, which is every drawing this fires on.
+      var currentRoom = nearestOther(index, sim.nodes[index][0], sim.nodes[index][1]);
+      var ordinary = Math.min(floor, currentRoom);
+      for (var k = 0; k < n; k++) {
+        if (k === index) continue;
+        var need = movedSet[k] ? floor : ordinary;
+        var dx = x - sim.nodes[k][0], dy = y - sim.nodes[k][1];
+        if (dx * dx + dy * dy < need * need) return false;
+      }
+      return true;
+    }
+
+    function constrainedCleanup(steps) {
+      for (var s = 0; s < steps; s++) {
+        var current = intersections(sim.links);
+        if (current === 0) return;
+        var counts = getCrossingCounts(sim);
+        var best = null;
+        for (var idx = 0; idx < n; idx++) {
+          if (counts[idx] === 0) continue;
+          var node = sim.nodes[idx];
+          var neighbors = getNeighbors(sim, node);
+          var targets = [];
+          if (neighbors.length) {
+            var cx = 0, cy = 0;
+            for (var q = 0; q < neighbors.length; q++) { cx += neighbors[q][0]; cy += neighbors[q][1]; }
+            cx /= neighbors.length; cy /= neighbors.length;
+            targets.push([cx, cy]);
+            targets.push([(node[0] + cx) / 2, (node[1] + cy) / 2]);
+          }
+          for (var dir = 0; dir < 8; dir++) {
+            var a = Math.PI * 2 * dir / 8;
+            targets.push([node[0] + Math.cos(a) * clearance,
+                          node[1] + Math.sin(a) * clearance]);
+            targets.push([node[0] + Math.cos(a) * expand * 0.5,
+                          node[1] + Math.sin(a) * expand * 0.5]);
+          }
+          for (var tIdx = 0; tIdx < targets.length; tIdx++) {
+            var tx = clamp01(targets[tIdx][0]), ty = clamp01(targets[tIdx][1]);
+            if (!respectsRoom(idx, tx, ty)) continue;
+            var delta = evaluateMoveDelta(sim, node, tx, ty, current);
+            if (delta >= 0) continue;
+            if (!best || delta < best.delta) {
+              best = { index: idx, x: tx, y: ty, delta: delta };
+            }
+          }
+        }
+        if (!best) return;
+        place(best.index, best.x, best.y, 'bubble-cleanup',
+          { crossingDelta: best.delta });
+      }
+    }
+
+    // --- the knot: everything transitively packed together around the seed ---
+    var knot = [seedIndex], inKnot = {};
+    inKnot[seedIndex] = true;
+    for (var q = 0; q < knot.length; q++) {
+      for (v = 0; v < n; v++) {
+        if (inKnot[v]) continue;
+        if (pointDistance(sim.nodes[knot[q]], sim.nodes[v]) < clearance) {
+          inKnot[v] = true; knot.push(v);
+          if (knot.length >= maxMoved) break;
+        }
+      }
+      if (knot.length >= maxMoved) break;
+    }
+
+    var centre;
+    if (options.centrePoint) {
+      centre = [options.centrePoint[0], options.centrePoint[1]];
+    } else if (centreMode === 'seed' || knot.length < 2) {
+      centre = [sim.nodes[seedIndex][0], sim.nodes[seedIndex][1]];
+    } else {
+      var kx = 0, ky = 0;
+      for (i = 0; i < knot.length; i++) { kx += sim.nodes[knot[i]][0]; ky += sim.nodes[knot[i]][1]; }
+      centre = [kx / knot.length, ky / knot.length];
+    }
+
+    // --- core: a homothety about the fixed centre ---
+    //
+    // One uniform scale factor for the whole knot, about one fixed point. That is
+    // an affine map with positive determinant, so it is a homeomorphism that takes
+    // straight segments to straight segments: two edges of the knot cross after it
+    // if and only if they crossed before. Interior crossings are therefore zero by
+    // construction, not by tuning.
+    //
+    // Two earlier attempts at this core are worth not repeating. Pushing each
+    // vertex away from whichever anchor caught it produced 8 interior crossings on
+    // graph 42 and 1.2x-settle drift on graph 170. Pushing each one outward to
+    // "the smallest radius that clears" is radial but NOT uniform, and non-uniform
+    // radial maps do not preserve straight lines -- that raised interior crossings
+    // to 16. Only the uniform version has the property.
+    //
+    // And because a homothety about C maps the set's centroid G to C + k(G - C),
+    // taking C = G pins the centroid exactly. The bubble cannot slide off its own
+    // centre, which is the whole reason the centre is worth choosing.
+    //
+    // The one non-affine step is unavoidable: coincident vertices stay coincident
+    // under any affine map, so each stack is fanned onto a small circle first. The
+    // fan radius is chosen so that scaling alone will carry them to `expand` apart.
+    var stacks = {};
+    for (i = 0; i < knot.length; i++) {
+      var key = sim.nodes[knot[i]][0].toFixed(9) + ',' + sim.nodes[knot[i]][1].toFixed(9);
+      (stacks[key] || (stacks[key] = [])).push(knot[i]);
+    }
+    var fanned = 0;
+    for (var sk in stacks) {
+      if (!stacks.hasOwnProperty(sk)) continue;
+      var group = stacks[sk];
+      if (group.length < 2) continue;
+      // m points evenly on a circle of radius R are 2*R*sin(pi/m) apart; solve for
+      // the R that puts them exactly `clearance` apart, and let the scaling below
+      // carry that to `expand`.
+      var m = group.length;
+      var fanR = clearance / (2 * Math.sin(Math.PI / m));
+      var gx = sim.nodes[group[0]][0], gy = sim.nodes[group[0]][1];
+      for (var gi = 0; gi < m; gi++) {
+        var ga = 2 * Math.PI * gi / m;
+        place(group[gi], clamp01(gx + Math.cos(ga) * fanR),
+                         clamp01(gy + Math.sin(ga) * fanR),
+              'bubble-fan', { stackSize: m, fanRadius: fanR });
+        fanned++;
+      }
+    }
+
+    // Recompute the centre after fanning so it is the centroid of what we scale.
+    if (!options.centrePoint && centreMode !== 'seed' && knot.length >= 2) {
+      var rx = 0, ry = 0;
+      for (i = 0; i < knot.length; i++) { rx += sim.nodes[knot[i]][0]; ry += sim.nodes[knot[i]][1]; }
+      centre = [rx / knot.length, ry / knot.length];
+    }
+
+    // Scale factor: enough to bring the knot's tightest pair out to `expand`.
+    var tightest = Infinity;
+    for (i = 0; i < knot.length; i++) {
+      for (var b2 = i + 1; b2 < knot.length; b2++) {
+        var dpair = pointDistance(sim.nodes[knot[i]], sim.nodes[knot[b2]]);
+        if (dpair < tightest) tightest = dpair;
+      }
+    }
+    // Scale to the DILATION FACTOR, not to whatever the worst pair demands. Asking
+    // for expand/tightest pinned the cap at 8x on both test graphs -- a knot 0.03
+    // across became 0.24, and essentially all of the damage was the perimeter of a
+    // blown-up knot colliding with the rest of the drawing. The tightest pair is
+    // the wrong target: it is one pair, and the wave and the cleanup exist to deal
+    // with residue. Ask for the settle distance and stop at expandFactor.
+    var scale = tightest > 1e-9 ? clearance / tightest : 1;
+    var scaleCap = options.maxScale === undefined ? expandFactor : options.maxScale;
+    scale = Math.max(1, Math.min(scaleCap, scale));
+
+    for (i = 0; i < knot.length; i++) {
+      var kv2 = knot[i];
+      var nx2 = centre[0] + (sim.nodes[kv2][0] - centre[0]) * scale;
+      var ny2 = centre[1] + (sim.nodes[kv2][1] - centre[1]) * scale;
+      var cx2 = clamp01(nx2), cy2 = clamp01(ny2);
+      if (cx2 !== nx2 || cy2 !== ny2) clampedByBox++;
+      place(kv2, cx2, cy2, 'bubble-dilate', {
+        centre: centre.slice(), scale: scale, fanned: fanned > 0
+      });
+    }
+    peakCrossings = Math.max(peakCrossings, intersections(sim.links));
+    if (cleanupBetweenCycles && cleanupSteps > 0) {
+      constrainedCleanup(Math.max(1, Math.round(cleanupSteps / (cycles + 1))));
+    }
+
+    // --- the wave: whoever the dilation shoved into, handled with steering ---
+    var frontier = knot.slice();
+    var cyclesRun = 0;
+    for (var cyc = 0; cyc < cycles; cyc++) {
+      var next = [];
+      for (var f = 0; f < frontier.length; f++) {
+        var anchorIndex = frontier[f];
+        var victims = [];
+        for (v = 0; v < n; v++) {
+          if (v === anchorIndex) continue;
+          // Selection uses the SETTLE distance, not the expanded one: "who is too
+          // close" is a question about the room we intend to keep. Using `expand`
+          // here swept in 40 vertices on a 60v graph and turned a local bubble
+          // into a global one -- 775 new crossings against 59.
+          var dd = pointDistance(sim.nodes[v], sim.nodes[anchorIndex]);
+          if (dd < clearance - 1e-12) victims.push({ index: v, d: dd });
+        }
+        if (victims.length === 0) continue;
+        victims.sort(function(a, b) { return a.d - b.d; });
+        for (var w = 0; w < victims.length; w++) {
+          if (movedOrder.length >= maxMoved) break;
+          var spot = pushFrom(anchorIndex, victims[w].index, w, victims.length);
+          if (!spot) continue;
+          if (spot.usedFallback) fallbackCount++;
+          place(victims[w].index, spot.x, spot.y, 'bubble-push', {
+            anchor: anchorIndex,
+            cycle: cyc + 1,
+            turnRadians: spot.turn,
+            roomAtLanding: spot.room,
+            radius: spot.radius,
+            usedFallback: !!spot.usedFallback,
+            fromDistance: victims[w].d
+          });
+          next.push(victims[w].index);
+        }
+      }
+      cyclesRun = cyc + 1;
+      peakCrossings = Math.max(peakCrossings, intersections(sim.links));
+      if (next.length === 0) break;
+      var seen = {};
+      frontier = next.filter(function(x) {
+        if (seen[x]) return false; seen[x] = true; return true;
+      });
+      if (cleanupBetweenCycles && cleanupSteps > 0) {
+        constrainedCleanup(Math.max(1, Math.round(cleanupSteps / cycles)));
+      }
+    }
+
+    if (schedule.length === 0) return null;
+    if (!cleanupBetweenCycles && cleanupSteps > 0) constrainedCleanup(cleanupSteps);
+
+    var finalCrossings = intersections(sim.links);
+
+    // Did it actually do the thing? Report the achieved separation so a caller --
+    // or a test -- can assert on the contract rather than on the solve.
+    function minSpacingAmong(g, set) {
+      var best = Infinity;
+      for (var a = 0; a < set.length; a++) {
+        for (var b = 0; b < n; b++) {
+          if (set[a] === b) continue;
+          var d = pointDistance(g.nodes[set[a]], g.nodes[b]);
+          if (d < best) best = d;
+        }
+      }
+      return best === Infinity ? null : best;
+    }
+
+    var finalPos = {};
+    for (var sIdx = 0; sIdx < schedule.length; sIdx++) {
+      finalPos[schedule[sIdx].index] = schedule[sIdx];
+    }
+    var positions = Object.keys(finalPos).map(function(k) { return finalPos[k]; });
+
+    return {
+      strategy: 'knot-dilation',
+      positions: positions,
+      schedule: schedule,
+      component: movedOrder.slice(),
+      seedVertex: seedIndex,
+      seed: [graph.nodes[seedIndex][0], graph.nodes[seedIndex][1]],
+      clearance: clearance,
+      expand: expand,
+      centre: centre,
+      centreMode: options.centrePoint ? 'explicit' : centreMode,
+      knotSize: knot.length,
+      scale: scale,
+      clampedByBox: clampedByBox,
+      fannedFromStacks: fanned,
+      cyclesRun: cyclesRun,
+      movedCount: movedOrder.length,
+      fallbackCount: fallbackCount,
+      violationsAfter: (function() {
+        var floor = keepFraction * clearance, bad = 0;
+        for (var a = 0; a < movedOrder.length; a++) {
+          for (var b = 0; b < n; b++) {
+            if (movedOrder[a] === b) continue;
+            if (pointDistance(sim.nodes[movedOrder[a]], sim.nodes[b]) < floor) { bad++; break; }
+          }
+        }
+        return bad;
+      })(),
+      pushCount: schedule.filter(function(s) { return s.mode === 'bubble-push'; }).length,
+      cleanupCount: schedule.filter(function(s) { return s.mode === 'bubble-cleanup'; }).length,
+      baseCrossings: baseCrossings,
+      peakCrossings: peakCrossings,
+      finalCrossings: finalCrossings,
+      minSpacingBefore: minSpacingAmong(graph, movedOrder),
+      minSpacingAfter: minSpacingAmong(sim, movedOrder),
+      accepted: finalCrossings <= baseCrossings,
+      reason: 'make room at v' + seedIndex + ': ' + movedOrder.length +
+        ' vertices dilated to ' + expand.toFixed(3) + ', settling at ' +
+        clearance.toFixed(3) + ', over ' +
+        cyclesRun + ' cycles'
     };
   }
 
@@ -10180,6 +10725,7 @@
   exports.findDisplacedVertexMove = findDisplacedVertexMove;
   exports.DISPLACED_DEFAULTS = DISPLACED_DEFAULTS;
   exports.suggestDilationCascade = suggestDilationCascade;
+  exports.suggestKnotDilation = suggestKnotDilation;
   exports.suggestRepulsionBubble = suggestRepulsionBubble;
   exports.medianLocalAnisotropy = medianLocalAnisotropy;
   exports.createSolverController = createSolverController;

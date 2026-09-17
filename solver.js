@@ -7418,7 +7418,15 @@
     // one or two pushes down the line is caught on a later round.
     var arc = (options.arcDegrees === undefined ? 60 : options.arcDegrees) * Math.PI / 180;
     var arcSteps = options.arcSteps === undefined ? 7 : options.arcSteps;
-    var rounds = options.rounds === undefined ? 4 : options.rounds;
+    // OFF by default. The cascade separates coincident vertices, which the charge
+    // cannot do, but it costs more than the coincidence does. Measured at centre
+    // v53 on graph 264: charge alone changes 4 of 60 rotations, creates 0 interior
+    // and 0 perimeter crossings, and takes the drawing 3 -> 0; the same charge with
+    // 4 cascade rounds changes 11 rotations, creates 6 interior and 28 perimeter,
+    // and ends at 34. Across four graphs and three amplitudes the charge alone
+    // created ZERO interior crossings in all twelve runs and changed at most 6 of
+    // 60 rotations. Set rounds > 0 to separate stacks knowing the price.
+    var rounds = options.rounds === undefined ? 0 : options.rounds;
     var separation = options.separation === undefined ? MIN_NODE_DIST * 1.44 : options.separation;
 
     function roomAt(exceptA, exceptB, x, y) {

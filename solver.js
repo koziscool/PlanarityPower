@@ -7398,20 +7398,136 @@
       if (!movedSet[index]) { movedSet[index] = true; movedOrder.push(index); }
     }
 
-    // --- fan any stack sitting on the centre, so the field has a direction ---
-    var atCentre = [];
-    for (i = 0; i < n; i++) {
-      if (pointDistance(sim.nodes[i], centre) < 1e-9) atCentre.push(i);
-    }
-    if (atCentre.length > 1) {
-      var fanR = Math.min(amplitude, MIN_NODE_DIST * 1.2);
-      for (var f = 0; f < atCentre.length; f++) {
-        var fa = 2 * Math.PI * f / atCentre.length;
-        place(atCentre[f], clamp01(centre[0] + Math.cos(fa) * fanR),
-                           clamp01(centre[1] + Math.sin(fa) * fanR),
-              'bubble-fan', { stackSize: atCentre.length });
+    // --- cascade: separate whatever is still too close, diverging the pair ---
+    //
+    // The charge below is a function of r alone, so it maps identical points to
+    // identical points -- coincident vertices share a radius AND a direction and
+    // receive the same push. A radial field can never separate them. Measured on
+    // graph 231 at v2 before this existed: the stacks [12,40] and [1,8,34,53] came
+    // through the charge still coincident, 0.0000 to 0.0000.
+    //
+    // The answer is not a fan with arbitrary even spacing -- that was tried and it
+    // sweeps edges across the neighbourhood for no reason, costing 19 crossings on
+    // graph 231 to buy separation. It is to DIVERGE the pair: send one north-east
+    // and the other north-west, picking each side by where there is actually room.
+    // A pair that is merely close diverges along the axis it already has; a pair
+    // that is coincident has no axis, so one is searched for. Same operation either
+    // way, which is why coincidence needs no special case.
+    //
+    // This runs after the charge and repeats, so a pair that only becomes too close
+    // one or two pushes down the line is caught on a later round.
+    var arc = (options.arcDegrees === undefined ? 60 : options.arcDegrees) * Math.PI / 180;
+    var arcSteps = options.arcSteps === undefined ? 7 : options.arcSteps;
+    var rounds = options.rounds === undefined ? 4 : options.rounds;
+    var separation = options.separation === undefined ? MIN_NODE_DIST * 1.44 : options.separation;
+
+    function roomAt(exceptA, exceptB, x, y) {
+      var best = Infinity;
+      for (var k = 0; k < n; k++) {
+        if (k === exceptA || k === exceptB) continue;
+        var dx = x - sim.nodes[k][0], dy = y - sim.nodes[k][1];
+        var d = Math.sqrt(dx * dx + dy * dy);
+        if (d < best) best = d;
       }
+      return best;
     }
+
+    // Send a and b to opposite sides of their midpoint, each free to swing within
+    // `arc` of the separation axis, each taking the side with more room.
+    function diverge(a, b, axis, round) {
+      var mx = (sim.nodes[a][0] + sim.nodes[b][0]) / 2;
+      var my = (sim.nodes[a][1] + sim.nodes[b][1]) / 2;
+      var half = separation / 2;
+      var base = Math.atan2(axis[1], axis[0]);
+      // Search DISTANCE as well as angle, and take the nearest landing that has
+      // real room. Placing each vertex at exactly separation/2 from the midpoint
+      // fixes the pair's distance from each other and says nothing about their
+      // distance from anyone else, so the pair lands in space that is already
+      // occupied and becomes the next round's violation. Measured on graph 231:
+      // v12 and v40 were separated in rounds 2, 7 AND 10, v8 in rounds 5, 6, 9 and
+      // 11 -- the cascade circulating rather than transporting.
+      //
+      // Searching outward is what carries congestion to the perimeter. A vertex in
+      // a packed neighbourhood has to travel further to find room, which is the
+      // whole point: the crowding has to go somewhere, and outward is where the
+      // space is.
+      function pick(which, sign) {
+        var best = null, fallback = null;
+        for (var ring = 0; ring < 8; ring++) {
+          var dist = half * (1 + ring * 0.5);
+          for (var t = 0; t < arcSteps; t++) {
+            var off = arcSteps === 1 ? 0 : (-1 + 2 * t / (arcSteps - 1)) * arc;
+            var ang = base + off + (sign < 0 ? Math.PI : 0);
+            var x = clamp01(mx + Math.cos(ang) * dist);
+            var y = clamp01(my + Math.sin(ang) * dist);
+            var room = roomAt(a, b, x, y);
+            var cand = { x: x, y: y, room: room, off: off, dist: dist };
+            if (!fallback || room > fallback.room) fallback = cand;
+            if (room < separation) continue;
+            var score = room - Math.abs(off) * 0.15 * separation;
+            if (!best || score > best.score) { cand.score = score; best = cand; }
+          }
+          if (best) break;   // nearest ring with genuine room wins
+        }
+        return best || fallback;
+      }
+      var pa = pick(a, 1), pb = pick(b, -1);
+      place(a, pa.x, pa.y, 'bubble-diverge',
+        { partner: b, round: round, turnRadians: pa.off, roomAtLanding: pa.room });
+      place(b, pb.x, pb.y, 'bubble-diverge',
+        { partner: a, round: round, turnRadians: pb.off, roomAtLanding: pb.room });
+    }
+
+    function cascadeRounds() {
+      for (var round = 1; round <= rounds; round++) {
+        // Worst offending pair first, and only pairs with at least one vertex
+        // inside the bubble -- the operation is local and stays local.
+        // Scope follows the vertices this operation has touched, not the original
+        // disc. A vertex pushed past the perimeter leaves the disc, and if scope is
+        // the disc then its remaining violations stop being seen -- the congestion
+        // reaches the edge and is abandoned there rather than resolved. Measured on
+        // graph 231: the cascade reported itself finished after 5 rounds with 6 of
+        // 8 moved vertices still inside the separation target, all of them outside
+        // the original radius.
+        var worst = null;
+        for (var a = 0; a < n; a++) {
+          var aIn = movedSet[a] || pointDistance(sim.nodes[a], centre) < radius;
+          for (var b = a + 1; b < n; b++) {
+            if (!aIn && !movedSet[b] &&
+                pointDistance(sim.nodes[b], centre) >= radius) continue;
+            var d = pointDistance(sim.nodes[a], sim.nodes[b]);
+            if (d >= separation) continue;
+            if (!worst || d < worst.d) worst = { a: a, b: b, d: d };
+          }
+        }
+        if (!worst) return round - 1;
+        var axis;
+        if (worst.d > 1e-9) {
+          axis = [(sim.nodes[worst.b][0] - sim.nodes[worst.a][0]) / worst.d,
+                  (sim.nodes[worst.b][1] - sim.nodes[worst.a][1]) / worst.d];
+        } else {
+          // Coincident: no axis exists, so search for the one with the most room.
+          var bestAxis = null;
+          for (var k2 = 0; k2 < 12; k2++) {
+            var ak = Math.PI * k2 / 12;
+            var ux2 = Math.cos(ak), uy2 = Math.sin(ak);
+            var r1 = roomAt(worst.a, worst.b,
+              sim.nodes[worst.a][0] + ux2 * separation / 2,
+              sim.nodes[worst.a][1] + uy2 * separation / 2);
+            var r2 = roomAt(worst.a, worst.b,
+              sim.nodes[worst.a][0] - ux2 * separation / 2,
+              sim.nodes[worst.a][1] - uy2 * separation / 2);
+            var sc = Math.min(r1, r2);
+            if (!bestAxis || sc > bestAxis.sc) bestAxis = { u: [ux2, uy2], sc: sc };
+          }
+          axis = bestAxis.u;
+        }
+        diverge(worst.a, worst.b, axis, round);
+      }
+      return rounds;
+    }
+
+    var atCentre = [];
 
     // --- the charge ---
     var inRange = [];
@@ -7440,6 +7556,7 @@
               falloff: 1 - it.r / radius
             });
     }
+    var roundsRun = cascadeRounds();
     if (schedule.length === 0) return null;
     var peakCrossings = intersections(sim.links);
 
@@ -7512,7 +7629,7 @@
       minPush: minPush,
       movedCount: movedOrder.length,
       inRangeCount: inRange.length,
-      fannedAtCentre: atCentre.length > 1 ? atCentre.length : 0,
+      roundsRun: roundsRun,
       baseCrossings: baseCrossings,
       peakCrossings: peakCrossings,
       finalCrossings: intersections(sim.links),

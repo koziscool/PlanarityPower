@@ -7353,6 +7353,23 @@
     var radius = options.radius === undefined ? 4 * amplitude : options.radius;
     // And do not record a move too small to see or to matter.
     var minPush = options.minPush === undefined ? 0.2 * amplitude : options.minPush;
+    // Optional anisotropy: `minorAxis` is the direction a collapsed cluster is
+    // squashed along, `axisBias` how far the push is rotated toward it (0 = pure
+    // radial, 1 = purely along the axis).
+    var minorAxis = options.minorAxis || null;
+    var axisBias = options.axisBias === undefined ? 0 : options.axisBias;
+    // Arc slack for coincident vertices. A displacement field is a function of
+    // position, so vertices at the same point always receive the same push -- no
+    // amount of biasing separates them. Measured on graph 5: ten coincident
+    // vertices each moved 0.0157 at exactly 48 degrees, arriving still coincident,
+    // having dragged ten sets of edges across the neighbourhood together for 32
+    // crossings on one frame.
+    //
+    // So a coincident group is fanned across an arc centred on the biased
+    // direction, alternating sides: one north-east, the next north-west, the next
+    // wider still. The bias supplies the direction, this supplies the divergence.
+    var coincidentArc = (options.coincidentArc === undefined ? 70 : options.coincidentArc)
+      * Math.PI / 180;
     if (amplitude >= radius) radius = amplitude * 1.5;   // keep the map monotone
     var cleanupSteps = options.cleanupSteps === undefined ? 40 : options.cleanupSteps;
     var keepFraction = options.keepFraction === undefined ? 0.75 : options.keepFraction;
@@ -7544,6 +7561,22 @@
       if (d0 < radius) inRange.push({ index: i, r: d0 });
     }
     if (inRange.length < 2) return null;
+
+    // Index the coincident groups among the vertices about to be pushed.
+    var coGroup = {}, coRank = {}, coSize = {};
+    for (i = 0; i < inRange.length; i++) {
+      var ck = sim.nodes[inRange[i].index][0].toFixed(9) + ',' +
+               sim.nodes[inRange[i].index][1].toFixed(9);
+      if (coGroup[ck] === undefined) coGroup[ck] = [];
+      coGroup[ck].push(inRange[i].index);
+    }
+    for (var ck2 in coGroup) {
+      if (!coGroup.hasOwnProperty(ck2)) continue;
+      var grp = coGroup[ck2];
+      for (var gi2 = 0; gi2 < grp.length; gi2++) {
+        coRank[grp[gi2]] = gi2; coSize[grp[gi2]] = grp.length;
+      }
+    }
     // Nearest first, which is what a charge looks like. Ordering is purely
     // cosmetic here: every vertex is pushed exactly once and its destination is a
     // function of its ORIGINAL radius, so the final positions are identical
@@ -7557,11 +7590,61 @@
       if (push < minPush) continue;
       var ux = (sim.nodes[it.index][0] - centre[0]) / it.r;
       var uy = (sim.nodes[it.index][1] - centre[1]) / it.r;
+      var turned = 0;
+      if (minorAxis && axisBias > 0) {
+        // A collapsed cluster is a LINE, and pushing radially from a point on that
+        // line sends most vertices along it -- toward the neighbours they already
+        // have, which is not the room that is missing. Measured on graph 3, the
+        // target cluster has an axis ratio of 0.083: 0.0221 long and 0.0018 wide.
+        // So rotate the push toward the minor axis, the direction the cluster is
+        // collapsed along, keeping each vertex on the side it is already on.
+        var proj = ux * minorAxis[0] + uy * minorAxis[1];
+        var sgn = proj >= 0 ? 1 : -1;
+        var bx = ux * (1 - axisBias) + minorAxis[0] * sgn * axisBias;
+        var by = uy * (1 - axisBias) + minorAxis[1] * sgn * axisBias;
+        var bl = Math.sqrt(bx * bx + by * by);
+        if (bl > 1e-9) {
+          turned = Math.acos(Math.max(-1, Math.min(1, ux * (bx / bl) + uy * (by / bl))));
+          ux = bx / bl; uy = by / bl;
+        }
+      }
+      // Coincident group: fan across the arc, alternating sides of the axis, so
+      // one goes north-east and the next north-west instead of all going together.
+      var m3 = coSize[it.index] || 1;
+      if (m3 > 1 && coincidentArc > 0) {
+        var rank = coRank[it.index];
+        var side = (rank % 2 === 0) ? 1 : -1;
+        var tier = Math.floor(rank / 2);
+        var tiers = Math.max(1, Math.ceil(m3 / 2));
+        var frac = tiers === 1 ? 0 : tier / (tiers - 1);
+        var theta;
+        if (minorAxis) {
+          // EVERY member of the group takes the perpendicular as its base, one
+          // side then the other, with the arc spreading within each side. An
+          // earlier version let the first tiers fall through to the radial
+          // direction, and on graph 5 that centre's radial vector pointed ALONG
+          // the line: the group fanned about +/-20 degrees, straight into the one
+          // direction with no room, while the non-coincident vertices in the same
+          // shot correctly went to +/-105. Ten vertices dispersing 90 degrees
+          // wrong cost 84 -> 433 crossings in ten frames.
+          ux = minorAxis[0]; uy = minorAxis[1];
+          if (side < 0) { ux = -ux; uy = -uy; }
+          theta = coincidentArc * (frac - 0.5);
+        } else {
+          theta = side * (coincidentArc * (0.35 + 0.65 * frac));
+        }
+        var cs = Math.cos(theta), sn = Math.sin(theta);
+        var rx = ux * cs - uy * sn, ry = ux * sn + uy * cs;
+        ux = rx; uy = ry;
+        // Graduated distance too, so a fanned group does not land on one circle.
+        push = push * (0.8 + 0.5 * frac);
+      }
       var nr = it.r + push;
       place(it.index, clamp01(centre[0] + ux * nr), clamp01(centre[1] + uy * nr),
             'bubble-charge', {
               fromRadius: it.r, toRadius: nr, pushed: push,
-              falloff: 1 - it.r / radius
+              falloff: 1 - it.r / radius,
+              turnedToAxis: turned
             });
     }
     var roundsRun = cascadeRounds();
@@ -7635,6 +7718,8 @@
       amplitude: amplitude,
       radius: radius,
       minPush: minPush,
+      axisBias: axisBias,
+      coincidentArc: coincidentArc * 180 / Math.PI,
       movedCount: movedOrder.length,
       inRangeCount: inRange.length,
       roundsRun: roundsRun,

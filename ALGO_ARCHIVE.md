@@ -986,3 +986,127 @@ Not these two graphs. A perturbation strategy has to be measured the way the
 displaced rung was: wired to a controller rung, run over the full six-seed
 benchmark, against the arm with it off. Anything else cannot separate the strategy
 from the RNG.
+
+## 7. Barrier-edge placement — reflection / depth-fraction, both tried and reverted
+
+`anchorBreakTransferPositions` (`solver.js:2572`) — the placement step inside the
+main barrier-edge stratagem, `stage2-anchor-break-barrier-transfer`, worth roughly
+a third of moves at 60v — routinely places several transferred component vertices
+at bit-identical coordinates. Root cause: an ungrounded chain member's only
+"anchor" is the single chain member placed just before it, and `centroid` of one
+point is that point. Confirmed present in `findAnchorBreakRepairMove` too (the
+cleanup pass run right after placement) — same shape, a different function: it
+moves a vertex to `centroid(its neighbours)` with no `isTooClose` check, so it can
+independently re-collapse what placement just separated.
+
+**Three things were tried in one session, in order, each motivated by where the
+last one measured as wrong. All three were reverted; the code is back to the
+original centroid/margin fallback.**
+
+1. **Exclude same-component neighbours from "real anchor" status**, so a chain
+   member can't treat the vertex placed just before it as independent information.
+   Insufficient alone: measured 149/152 candidates still degenerate, because
+   *siblings sharing one real external anchor* (e.g. two vertices both adjacent to
+   the same barrier endpoint) collapse onto each other the identical way — centroid
+   of one shared point is still one point, real anchor or not.
+
+2. **Always blend each vertex's own reflection** (its pre-transfer position
+   mirrored across the barrier line) into whatever real anchors it has, via
+   `centroid(realAnchors + reflectedSelf)`. This is a genuine isometry contribution
+   per vertex, so it can't produce exact ties between two different starting
+   positions — measured collapse-pairs dropped 1693 → 224 (~87%) at the isolated
+   function level. **But it regressed solve rate badly**: on the exact terminal
+   position of a hand-played 60v game
+   (`~/Downloads/solver-graph-1-replay.json`, move 341, 33 crossings, barrier
+   v0-v19, 29-vertex component), old code found `transferCrossings: 24,
+   finalCrossings: 0` — solves the whole graph — and this version found
+   `transferCrossings: 312, finalCrossings: 259` on the *identical* candidate —
+   rejected outright. Aggregate (seed 12345, 20 puzzles, own harness, not the
+   documented headless baseline — see caveat below): solve rate roughly halved or
+   worse at both sizes (90v 6/20 → 1/20, 60v 14/20 → 7/20), transfer-strategy
+   usage share cut by more than half. **Collapsing a chain to a point had been
+   load-bearing** — it costs nothing in crossings among the chain's own members
+   (zero area, nothing to sweep through), while reflecting to true shape and depth
+   apparently dumps the component into real conflict with whatever's already on
+   the target side.
+
+3. **Depth-fraction**: search the anchor vertex's (the one closest to the barrier
+   line) own maximum safe reflection depth over a small fixed candidate list
+   (`[1, 0.75, 0.5, 0.3, 0.15]` of full reflection depth, largest first that
+   doesn't cost it a new crossing via `evaluateMoveDelta`), then apply that same
+   fraction to every vertex in the component via an affine interpolation from its
+   own point on the barrier line (zero depth) out to its own full reflection (full
+   depth). Deliberately a small enumerable policy, not an adaptive search, on the
+   theory that triangle triage already failed once from a diffuse policy despite
+   an exact trigger (§ Controller Layer notes on `CONTROLLER_MAP.md`). **The
+   underlying guarantee generalizes cleanly**: for a *fixed* shared fraction `t`,
+   the map is affine in each vertex's original position (a weighted blend of two
+   affine maps — projection onto the barrier line and reflection across it), so
+   applying the same `t` to the whole component preserves exactly which of its own
+   edges cross each other; in the barrier's own tangent/normal coordinates the
+   linear part is `diag(1, -t)`, non-degenerate for any `t > 0`. Measured much
+   closer to viable: same graph-1 candidate went from catastrophic (312/259) to a
+   near-miss (`transferCrossings: 35, finalCrossings: 35, finalDamage: 2` — needs
+   `<= 0`), and transfer-strategy usage climbed back to 9.0%/9.2% (90v/60v) against
+   old code's 10.9%/18.7%. **Solve rate still did not recover** — 1/20 (90v),
+   8/20 (60v) against old code's 6/20, 14/20. Reverted rather than shipped as a
+   partial win, since the actual bar (solves) wasn't cleared.
+
+### Case study that shaped the diagnosis: `~/Downloads/solver-graph-17-replay.json`
+
+A 60v hand-played session where an "obviously" barrier-edge situation over v0-v1
+was visible by eye around move 160 but didn't resolve until move 290-325, via
+`stage3-dominant-barrier-transfer` — a different, separate function from the one
+above. Traced move-by-move (`suggestDominantBarrierTransfer` and
+`suggestAnchorBreakBarrierTransfer` called directly against reconstructed graph
+states at several points in the window):
+
+- **`dominant-barrier` found and correctly tested barrier v0-v1 on every single
+  attempt from move 165 to 289** (125+ moves) — its dominance gate (one edge
+  carrying >=50% of crossings) was satisfied continuously the whole time. Its best
+  candidate kept genuinely improving (`finalCrossings` 16 -> 9 -> 6 -> 6 -> 5
+  across the window) but was rejected every time regardless, because this strategy
+  is a pure closer — `accepted: finalCrossings === 0` only, never a partial
+  improvement (matches `CONTROLLER_MAP.md`, "The closers are <1% of moves and
+  decide 43% of solves"). Not a perception failure; a cost of the all-or-nothing
+  accept rule, concretely measured rather than inferred.
+- **`anchor-break-barrier-transfer` also tried barrier v0-v1 on every attempt in
+  the same window and never accepted it**, for a different, structural reason:
+  its BFS-grown component correctly respects graph adjacency, and the "obvious"
+  15-vertex mass on the small side of that barrier is not one same-side-connected
+  piece — it is *two disconnected islands* (8 and 7 vertices) that can only reach
+  each other via a path through the wrong side. `dominant-barrier`'s component
+  rule ("everyone geometrically on this side," connectivity ignored entirely)
+  grabs all 15 at once; that's the actual reason it eventually succeeds where the
+  more conservative BFS-based component can't, not a smarter search.
+- **Both islands are blocked by the same handful of vertices regardless of which
+  one moves** — v55 and the barrier endpoint v0 were the top crossing-involved
+  vertices in both islands' simulated aftermaths (v55: 10 and 12 crossings
+  respectively). A specific, identified obstruction, not diffuse.
+- **On this same stuck candidate, old (degenerate) code gets measurably closer to
+  acceptance than the depth-fraction version**: `finalDamage` 3-6 across the
+  window for old code's 8-vertex-island attempt, vs 10-15 for the depth-fraction
+  version, on the identical component. Neither succeeds, but this is a second,
+  independent data point for the same "collapsing costs nothing internally, so
+  repair's whole budget goes to external conflict" property found on graph-1 —
+  worth remembering as a reason *not* to drop the near-zero end of any future
+  fraction ladder, rather than a reason the fix attempts were wrong in direction.
+
+### Where this leaves it
+
+Not shipped. If revisited: a fraction ladder that includes a genuinely near-zero
+candidate alongside the deeper ones (so cramped cases keep the collapse
+behaviour's advantage) rather than depth-fraction's `[1, .75, .5, .3, .15]` floor,
+was proposed but not built before the session moved on. Also unaddressed:
+`suggestDominantBarrierTransfer`'s closer-only accept rule looks like a concrete,
+separate, measured opportunity — letting it accept a strict improvement the way
+`anchor-break-barrier-transfer` already does, not only a projected zero.
+
+**Caveat on the aggregate numbers above**: none of them reproduce the
+`CONTROLLER_MAP.md`-documented 55%/80% "runs ending degenerate" baseline under the
+same 20-puzzle/seed-12345 protocol — this session's own harness read the
+unmodified code at 100%/95% degenerate under a `MIN_NODE_DIST` threshold, almost
+certainly a looser measure than whatever produced the documented number (language
+elsewhere is "bit-identical," a stricter test). Before/after comparisons within
+this session used one harness consistently and are internally valid; the absolute
+rates are not comparable to the documented ones.

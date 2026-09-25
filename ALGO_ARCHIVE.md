@@ -1110,3 +1110,65 @@ certainly a looser measure than whatever produced the documented number (languag
 elsewhere is "bit-identical," a stricter test). Before/after comparisons within
 this session used one harness consistently and are internally valid; the absolute
 rates are not comparable to the documented ones.
+
+## 8. Separating-triangle corner swap — developed and verified, not yet deployed
+
+A new primitive, distinct from anything in the ladder. Given a separating triangle
+(three mutually-adjacent vertices A/B/C splitting the graph into an interior
+component and everything else), fix one corner (A) and find the *unique affine
+map* T with T(A)=A, T(B)=C, T(C)=B — then apply that same T to every interior
+vertex too, not just the two corners being swapped.
+
+**Why this is more than a cute trick.** Affine maps preserve which line segments
+cross which (established earlier this session, § Barrier-edge placement). Applying
+the same T to the whole closed system (A, B, C, and everyone interior) therefore
+preserves the interior's own crossing count *exactly* — if it was clean, it stays
+clean, mirrored. That guarantee is what makes an otherwise-uncommittable move
+committable: greedy single-vertex descent won't walk B toward where it needs to go
+if the direct path drags B's interior-facing edges across the rest of the interior
+first, making the intermediate state look worse. Bundling the corner swap with the
+interior's correlated motion into one atomic move removes that cost analytically,
+not just via simulation — stronger than the guarantee barrier-edge has on any part
+of its own bundle.
+
+**How the motivating case was found.** Watching `~/Downloads/solver-graph-11-replay.json`
+(60v, hand-played): move 302, 4 crossings, all of them traceable to one conflict —
+edge 12-32 sweeping across four of v34's edges (v34 has degree 11). v32's exterior
+connections pull it toward the interior of a *second* triangle (2,12,34), sharing
+the 2-34 edge with the first triangle (2,32,34) that v32 is itself a corner of.
+v32's own interior neighbours (16, 54, within (2,32,34)'s 6-vertex interior
+[5,9,16,19,49,54]) make a naive relocation costly. The controller never finds this:
+traced move-by-move, the run thrashes at 4-9 crossings for 140 moves (302-442),
+with `finisher-separating-triangle` firing three times and only ever returning to
+4, before accidentally solving via an unrelated `stage3-dominant-barrier-transfer`
+at move 443.
+
+**Verified directly** (`check-triangle-swap.js`, standalone, no `solver.js`
+changes — `node check-triangle-swap.js` reproduces this): fixing A=2, swapping
+B=32/C=34, carrying the 6 interior vertices along —
+
+- sanity check on the affine map itself: `M*u = v` and `M*v = u` to floating-point
+  precision (`u = B-A`, `v = C-A`);
+- closed-system crossings (edges with both endpoints in {2,32,34} u interior):
+  **0 before, 0 after** — the guarantee held exactly, as predicted;
+- **whole-graph crossings: 4 -> 0.** Not merely improved — this one transform
+  fully solves the position;
+- handed off to the existing `solverStep` loop from the transformed position:
+  **0 further moves needed.**
+
+One coordinated move reaches in a single step what the actual run took another
+~165 moves (many of them pure thrash) to stumble into by accident, on a real,
+unmodified game position.
+
+### Where this stands: development done, deployment not understood yet
+
+This was one hand-verified instance, not a general detector. What's *not* yet
+figured out, deliberately left open rather than guessed at: when the controller
+should look for this pattern at all (which separating triangles, at what stall/
+count gate); which corner to fix (mathematically any of the three works — is this
+a small enumerated choice, same idiom as everything else this session, or does one
+choice dominate for a structural reason not yet understood); and how it should
+compose with the rest of the ladder (a genuine new leverage point, or a narrow
+special case of something more general). Per the session's own framing: robust,
+well-understood *development* has to come before deciding how to *deploy* something
+— this is recorded as the former, deliberately not yet attempted as the latter.
